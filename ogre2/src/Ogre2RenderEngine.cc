@@ -1157,7 +1157,7 @@ void Ogre2RenderEngine::CreateRenderWindow()
       handle = std::to_string((uintptr_t)&vulkanX11Data);
     }
   }
-  else
+  else if (this->dataPtr->graphicsAPI != GraphicsAPI::METAL)
   {
     handle = std::to_string(this->dummyWindowId);
   }
@@ -1188,6 +1188,19 @@ std::string Ogre2RenderEngine::CreateRenderWindow(const std::string &_handle,
       params["SDL2x11"] = _handle;
     }
   }
+  else if (this->dataPtr->graphicsAPI == GraphicsAPI::METAL)
+  {
+    if (_handle.empty() || _handle == "0")
+    {
+      params["windowType"] = "null";
+      params["surface_less"] = "Yes";
+    }
+    else
+    {
+      params["externalWindowHandle"] = _handle;
+      params["hidden"] = "true";
+    }
+  }
   else
   {
     // if use current gl then don't include window handle params
@@ -1209,9 +1222,12 @@ std::string Ogre2RenderEngine::CreateRenderWindow(const std::string &_handle,
   // TODO(anyone): determine api without qt
 
 #if defined(__APPLE__)
-  // Set the macAPI for Ogre based on the Qt implementation
-  params["macAPI"] = "cocoa";
-  params["macAPICocoaUseNSView"] = "true";
+  if (this->dataPtr->graphicsAPI != GraphicsAPI::METAL)
+  {
+    // Set the macAPI for Ogre based on the Qt implementation
+    params["macAPI"] = "cocoa";
+    params["macAPICocoaUseNSView"] = "true";
+  }
 #endif
 
   // Hide window if dimensions are less than or equal to one.
