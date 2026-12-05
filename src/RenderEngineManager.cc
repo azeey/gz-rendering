@@ -492,6 +492,18 @@ void RenderEngineManagerPrivate::RegisterDefaultEngines()
   registerStaticOrSolibPlugin(ogre2EngineName, ogre2StaticFilename,
       /*_solibFilename=*/"");
 #endif
+
+  // Register Remote
+  const std::string remoteEngineName = "remote";
+  const std::string remoteStaticFilename =
+      "static://gz::rendering::remote::Plugin";
+#if GZ_RENDERING_HAVE_REMOTE
+  registerStaticOrSolibPlugin(remoteEngineName, remoteStaticFilename,
+      libNamePrefix + remoteEngineName);
+#else
+  registerStaticOrSolibPlugin(remoteEngineName, remoteStaticFilename,
+      /*_solibFilename=*/"");
+#endif
 }
 
 //////////////////////////////////////////////////

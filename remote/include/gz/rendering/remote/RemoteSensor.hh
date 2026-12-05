@@ -1,0 +1,414 @@
+/*
+ * Copyright (C) 2026 Open Source Robotics Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+#ifndef GZ_RENDERING_REMOTE_REMOTESENSOR_HH_
+#define GZ_RENDERING_REMOTE_REMOTESENSOR_HH_
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <gz/common/Event.hh>
+
+#include "gz/rendering/base/BaseBoundingBoxCamera.hh"
+#include "gz/rendering/base/BaseCamera.hh"
+#include "gz/rendering/base/BaseDepthCamera.hh"
+#include "gz/rendering/base/BaseGpuRays.hh"
+#include "gz/rendering/base/BaseSegmentationCamera.hh"
+#include "gz/rendering/base/BaseSensor.hh"
+#include "gz/rendering/base/BaseThermalCamera.hh"
+#include "gz/rendering/base/BaseWideAngleCamera.hh"
+#include "gz/rendering/remote/Export.hh"
+#include "gz/rendering/remote/RemoteNode.hh"
+#include "gz/rendering/remote/RemoteProtocol.hh"
+#include "gz/rendering/remote/RemoteRenderTarget.hh"
+#include "gz/rendering/remote/RemoteViewportInterface.hh"
+
+namespace gz
+{
+  namespace rendering
+  {
+    inline namespace GZ_RENDERING_VERSION_NAMESPACE {
+    /// \brief Base proxy Sensor with unified Wire Protocol v2 batching hooks.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteSensor :
+      public BaseSensor<RemoteNode>
+    {
+      protected: RemoteSensor();
+
+      public: virtual ~RemoteSensor();
+
+      // Documentation inherited
+      public: virtual void SetVisibilityMask(uint32_t _mask) override;
+
+      // Documentation inherited
+      public: virtual void Destroy() override;
+
+      /// \brief Serialize sensor specification for SceneDeltaBatch::sensors.
+      public: virtual remote::SensorUpsert ToSensorUpsert() const;
+
+      /// \brief Build trigger item for SensorBatchTrigger.
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const;
+
+      /// \brief Apply a rendered SensorResultItem from SensorBatchResult.
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result);
+
+      /// \brief True if a pre-fetched batch result is waiting to be consumed.
+      public: bool HasPendingBatchResult() const
+      {
+        return this->hasPendingBatchResult;
+      }
+
+      public: void ClearPendingBatchResult()
+      {
+        this->hasPendingBatchResult = false;
+      }
+
+      /// \brief True if this sensor is an interactive GUI viewport camera
+      /// (excluded from automatic sensor-batch fan-out).
+      public: virtual bool IsRemoteViewportCamera() const { return false; }
+
+      /// \brief Mark this sensor dirty so RemoteScene emits SensorUpsert.
+      public: void MarkSensorDirty();
+
+      protected: bool hasPendingBatchResult = false;
+      protected: std::vector<remote::PropertyKV> extProps;
+
+      private: friend class RemoteScene;
+    };
+
+    /// \brief Proxy Camera supporting both sensor RGB capture AND interactive
+    /// GUI viewport presentation via RemoteViewportInterface + ShmViewportRing.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteCamera :
+      public BaseCamera<RemoteSensor>,
+      public remote::RemoteViewportInterface
+    {
+      protected: RemoteCamera();
+
+      public: virtual ~RemoteCamera();
+
+      // BaseCamera overrides
+      public: virtual void Init() override;
+      public: virtual void PreRender() override;
+      public: virtual void Render() override;
+      public: virtual void PostRender() override;
+      public: virtual void Capture(Image &_image) override;
+      public: virtual void Copy(Image &_image) const override;
+      public: virtual VisualPtr VisualAt(
+                  const math::Vector2i &_mousePos) override;
+      public: virtual void SetImageWidth(const unsigned int _width) override;
+      public: virtual void SetImageHeight(const unsigned int _height) override;
+      public: virtual void SetImageFormat(
+                  PixelFormat _format, bool _reinterpretable = false) override;
+      public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetNearClipPlane(const double _near) override;
+      public: virtual void SetFarClipPlane(const double _far) override;
+      public: virtual void SetProjectionType(
+                  CameraProjectionType _type) override;
+      public: virtual void Destroy() override;
+
+      // RemoteSensor overrides
+      public: virtual remote::SensorUpsert ToSensorUpsert() const override;
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result) override;
+      public: virtual bool IsRemoteViewportCamera() const override
+      {
+        return this->viewportEnabled;
+      }
+
+      // RemoteViewportInterface implementation
+      public: virtual uint64_t RemoteCameraId() const override;
+      public: virtual void SetViewportEnabled(bool _enabled) override;
+      public: virtual bool IsViewportEnabled() const override;
+      public: virtual std::string ShmName() const override;
+      public: virtual uint32_t ShmGeneration() const override;
+      public: virtual remote::ShmPixelFormat ViewportPixelFormat()
+                  const override;
+      public: virtual uint32_t FrameTransport() const override;
+      public: virtual bool RequestResize(
+                  uint32_t _width, uint32_t _height) override;
+      public: virtual void SyncViewportCamera() override;
+      public: virtual std::shared_ptr<remote::ShmViewportReader>
+                  ViewportReader() override;
+      public: virtual bool HasNewViewportFrame(
+                  uint64_t _lastFrameId) const override;
+      public: virtual bool AcquireViewportFrame(
+                  remote::ShmFrameView &_outFrame,
+                  uint64_t _minFrameId = 0) override;
+      public: virtual void ReleaseViewportFrame() override;
+      public: virtual void SetViewportFrameCallback(
+                  FrameReadyCallback _cb) override;
+
+      /// \brief Called by RemoteScene when a ViewportFrameNotify arrives.
+      public: void OnViewportFrameNotify(
+                  const remote::ViewportFrameNotify &_notify);
+
+      protected: virtual RenderTargetPtr RenderTarget() const override;
+
+      private: bool EnsureShmReaderOpenLocked();
+
+      private: RemoteRenderTexturePtr renderTexture;
+      private: mutable std::mutex viewportMtx;
+      private: bool viewportEnabled = false;
+      private: bool viewportResizeDirty = false;
+      private: uint32_t lastConfiguredWidth = 0;
+      private: uint32_t lastConfiguredHeight = 0;
+      private: std::string shmName;
+      private: uint32_t shmGeneration = 0;
+      private: remote::ShmPixelFormat shmFormat =
+          remote::ShmPixelFormat::RGBA8_SRGB;
+      private: uint32_t activeTransport = remote::kTransportShm;
+      private: std::atomic<uint64_t> latestNotifiedFrameId{0};
+      private: std::shared_ptr<remote::ShmViewportReader> shmReader;
+      private: std::shared_ptr<remote::ShmViewportReader> acquiredReader;
+      private: FrameReadyCallback frameCallback;
+
+      private: friend class RemoteScene;
+    };
+
+    /// \brief Proxy DepthCamera (also backs RgbdCameraSensor via
+    /// ConnectNewDepthFrame + ConnectNewRgbPointCloud).
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteDepthCamera :
+      public BaseDepthCamera<RemoteSensor>
+    {
+      protected: RemoteDepthCamera();
+
+      public: virtual ~RemoteDepthCamera();
+
+      public: virtual void Init() override;
+      public: virtual void PreRender() override;
+      public: virtual void Render() override;
+      public: virtual void PostRender() override;
+      public: virtual void Destroy() override;
+      public: virtual void CreateDepthTexture() override;
+      public: virtual const float *DepthData() const override;
+      public: virtual common::ConnectionPtr ConnectNewDepthFrame(
+                  std::function<void(const float *, unsigned int, unsigned int,
+                  unsigned int, const std::string &)> _subscriber) override;
+      public: virtual common::ConnectionPtr ConnectNewRgbPointCloud(
+                  std::function<void(const float *, unsigned int, unsigned int,
+                  unsigned int, const std::string &)> _subscriber) override;
+
+      public: virtual void SetImageWidth(const unsigned int _width) override;
+      public: virtual void SetImageHeight(const unsigned int _height) override;
+      public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetNearClipPlane(const double _near) override;
+      public: virtual void SetFarClipPlane(const double _far) override;
+
+      public: virtual remote::SensorUpsert ToSensorUpsert() const override;
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result) override;
+
+      protected: virtual RenderTargetPtr RenderTarget() const override;
+
+      private: RemoteRenderTexturePtr depthTexture;
+      private: std::vector<float> depthImage;
+      private: std::vector<float> rgbPointCloud;  // PF_FLOAT32_RGBA (4 floats/px)
+      private: std::vector<uint8_t> cachedRgb;
+      private: bool pendingBatchHasRgb = false;
+      private: common::EventT<void(const float *, unsigned int, unsigned int,
+                   unsigned int, const std::string &)> newDepthFrame;
+      private: common::EventT<void(const float *, unsigned int, unsigned int,
+                   unsigned int, const std::string &)> newRgbPointCloud;
+
+      private: friend class RemoteScene;
+    };
+
+    /// \brief Proxy GpuRays supporting uniform spherical scans and optional
+    /// rolling-shutter RayTable extension.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteGpuRays :
+      public BaseGpuRays<RemoteSensor>
+    {
+      protected: RemoteGpuRays();
+
+      public: virtual ~RemoteGpuRays();
+
+      public: virtual void Init() override;
+      public: virtual void PreRender() override;
+      public: virtual void Render() override;
+      public: virtual void PostRender() override;
+      public: virtual void Destroy() override;
+      public: virtual const float *Data() const override;
+      public: virtual void Copy(float *_dataDest) override;
+      public: virtual common::ConnectionPtr ConnectNewGpuRaysFrame(
+                  std::function<void(const float *_frame, unsigned int _width,
+                  unsigned int _height, unsigned int _depth,
+                  const std::string &_format)> _subscriber) override;
+      public: virtual RenderTargetPtr RenderTarget() const override;
+
+      public: virtual void SetRayCount(int _samples) override;
+      public: virtual void SetVerticalRayCount(int _samples) override;
+      public: virtual void SetAngleMin(double _angle) override;
+      public: virtual void SetAngleMax(double _angle) override;
+      public: virtual void SetVerticalAngleMin(const double _angle) override;
+      public: virtual void SetVerticalAngleMax(const double _angle) override;
+      public: virtual void SetNearClipPlane(const double _near) override;
+      public: virtual void SetFarClipPlane(const double _far) override;
+
+      /// \brief Attach explicit hardware-RT RayTable spec.
+      public: void SetRayTable(const remote::RayTableSpec &_rayTable);
+
+      public: virtual remote::SensorUpsert ToSensorUpsert() const override;
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result) override;
+
+      private: RemoteRenderTexturePtr renderTexture;
+      private: std::vector<float> scanBuffer;  // 3 floats/ray: [range, intensity, 0]
+      private: bool hasRayTable = false;
+      private: remote::RayTableSpec rayTable;
+      private: common::EventT<void(const float *, unsigned int, unsigned int,
+                   unsigned int, const std::string &)> newGpuRaysFrame;
+
+      private: friend class RemoteScene;
+    };
+
+    /// \brief Proxy ThermalCamera.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteThermalCamera :
+      public BaseThermalCamera<RemoteSensor>
+    {
+      protected: RemoteThermalCamera();
+
+      public: virtual ~RemoteThermalCamera();
+
+      public: virtual void Init() override;
+      public: virtual void PreRender() override;
+      public: virtual void Render() override;
+      public: virtual void PostRender() override;
+      public: virtual void Destroy() override;
+      public: virtual common::ConnectionPtr ConnectNewThermalFrame(
+                  std::function<void(const uint16_t *, unsigned int,
+                  unsigned int, unsigned int,
+                  const std::string &)> _subscriber) override;
+
+      public: virtual remote::SensorUpsert ToSensorUpsert() const override;
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result) override;
+
+      protected: virtual RenderTargetPtr RenderTarget() const override;
+
+      private: RemoteRenderTexturePtr thermalTexture;
+      private: std::vector<uint16_t> thermalBuffer;
+      private: common::EventT<void(const uint16_t *, unsigned int, unsigned int,
+                   unsigned int, const std::string &)> newThermalFrame;
+
+      private: friend class RemoteScene;
+    };
+
+    /// \brief Proxy SegmentationCamera.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteSegmentationCamera :
+      public BaseSegmentationCamera<RemoteSensor>
+    {
+      protected: RemoteSegmentationCamera();
+
+      public: virtual ~RemoteSegmentationCamera();
+
+      public: virtual void Init() override;
+      public: virtual void PreRender() override;
+      public: virtual void Render() override;
+      public: virtual void PostRender() override;
+      public: virtual void Destroy() override;
+      public: virtual void CreateSegmentationTexture() override;
+      public: virtual void LabelMapFromColoredBuffer(
+                  uint8_t *_labelBuffer) const override;
+      public: virtual common::ConnectionPtr ConnectNewSegmentationFrame(
+                  std::function<void(const uint8_t *, unsigned int,
+                  unsigned int, unsigned int,
+                  const std::string &)> _subscriber) override;
+
+      public: virtual remote::SensorUpsert ToSensorUpsert() const override;
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result) override;
+
+      protected: virtual RenderTargetPtr RenderTarget() const override;
+
+      private: RemoteRenderTexturePtr segTexture;
+      private: std::vector<uint8_t> segBuffer;
+      private: common::EventT<void(const uint8_t *, unsigned int, unsigned int,
+                   unsigned int, const std::string &)> newSegmentationFrame;
+
+      private: friend class RemoteScene;
+    };
+
+    /// \brief Proxy WideAngleCamera.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteWideAngleCamera :
+      public BaseWideAngleCamera<RemoteSensor>
+    {
+      protected: RemoteWideAngleCamera();
+      public: virtual ~RemoteWideAngleCamera();
+
+      public: virtual void Init() override;
+      public: virtual void Render() override;
+      public: virtual void PostRender() override;
+      public: virtual common::ConnectionPtr ConnectNewWideAngleFrame(
+                  std::function<void(const unsigned char *, unsigned int,
+                  unsigned int, unsigned int,
+                  const std::string &)> _subscriber) override;
+
+      public: virtual remote::SensorUpsert ToSensorUpsert() const override;
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result) override;
+
+      protected: virtual RenderTargetPtr RenderTarget() const override;
+
+      private: RemoteRenderTexturePtr wideTexture;
+      private: std::vector<unsigned char> wideBuffer;
+      private: common::EventT<void(const unsigned char *, unsigned int,
+                   unsigned int, unsigned int,
+                   const std::string &)> newWideAngleFrame;
+
+      private: friend class RemoteScene;
+    };
+
+    /// \brief Proxy BoundingBoxCamera.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteBoundingBoxCamera :
+      public BaseBoundingBoxCamera<RemoteSensor>
+    {
+      protected: RemoteBoundingBoxCamera();
+      public: virtual ~RemoteBoundingBoxCamera();
+
+      public: virtual void Init() override;
+      public: virtual void Render() override;
+      public: virtual void PostRender() override;
+      public: virtual common::ConnectionPtr ConnectNewBoundingBoxes(
+                  std::function<void(
+                  const std::vector<BoundingBox> &)> _subscriber) override;
+      public: virtual void DrawBoundingBox(unsigned char *_data,
+                  const math::Color &_color,
+                  const BoundingBox &_box) const override;
+
+      protected: virtual RenderTargetPtr RenderTarget() const override;
+
+      private: RemoteRenderTexturePtr bboxTexture;
+      private: common::EventT<void(const std::vector<BoundingBox> &)>
+                   newBoundingBoxes;
+
+      private: friend class RemoteScene;
+    };
+    }
+  }
+}
+
+#endif  // GZ_RENDERING_REMOTE_REMOTESENSOR_HH_

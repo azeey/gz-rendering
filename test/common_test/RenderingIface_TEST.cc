@@ -46,6 +46,12 @@ static bool kHaveOptix = true;
 static bool kHaveOptix = false;
 #endif
 
+#if GZ_RENDERING_HAVE_REMOTE
+static bool kHaveRemote = true;
+#else
+static bool kHaveRemote = false;
+#endif
+
 
 /////////////////////////////////////////////////
 // get the number of default engines available
@@ -55,6 +61,7 @@ unsigned int defaultEnginesForTest()
   count += kHaveOgre;
   count += kHaveOgre2;
   count += kHaveOptix;
+  count += kHaveRemote;
   return count;
 }
 
@@ -66,6 +73,7 @@ TEST(RenderingIfaceTest, HasEngine)
 
   EXPECT_EQ(kHaveOgre, rendering::hasEngine("ogre"));
   EXPECT_EQ(kHaveOgre2, rendering::hasEngine("ogre2"));
+  EXPECT_EQ(kHaveRemote, rendering::hasEngine("remote"));
 }
 
 /////////////////////////////////////////////////

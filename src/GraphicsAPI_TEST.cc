@@ -37,6 +37,9 @@ TEST(GraphicsAPITest, GraphicsAPI)
   api = GraphicsAPIUtils::Set("METAL");
   EXPECT_EQ(GraphicsAPI::METAL, api);
 
+  api = GraphicsAPIUtils::Set("REMOTE");
+  EXPECT_EQ(GraphicsAPI::REMOTE, api);
+
   api = GraphicsAPIUtils::Set("invalid");
   EXPECT_EQ(GraphicsAPI::UNKNOWN, api);
 
@@ -51,6 +54,9 @@ TEST(GraphicsAPITest, GraphicsAPI)
 
   str = GraphicsAPIUtils::Str(GraphicsAPI::METAL);
   EXPECT_EQ("METAL", str);
+
+  str = GraphicsAPIUtils::Str(GraphicsAPI::REMOTE);
+  EXPECT_EQ("REMOTE", str);
 
   str = GraphicsAPIUtils::Str(static_cast<GraphicsAPI>(99));
   EXPECT_TRUE(str.empty());

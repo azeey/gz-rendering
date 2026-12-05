@@ -1,0 +1,138 @@
+/*
+ * Copyright (C) 2026 Open Source Robotics Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+#ifndef GZ_RENDERING_REMOTE_REMOTENODE_HH_
+#define GZ_RENDERING_REMOTE_REMOTENODE_HH_
+
+#include <cstdint>
+#include <string>
+
+#include <gz/math/Pose3.hh>
+#include <gz/math/Vector3.hh>
+
+#include "gz/rendering/base/BaseNode.hh"
+#include "gz/rendering/remote/Export.hh"
+#include "gz/rendering/remote/RemoteObject.hh"
+#include "gz/rendering/remote/RemoteRenderTypes.hh"
+
+namespace gz
+{
+  namespace rendering
+  {
+    inline namespace GZ_RENDERING_VERSION_NAMESPACE {
+    typedef BaseNodeStore<RemoteNode> RemoteNodeStore;
+    typedef std::shared_ptr<RemoteNodeStore> RemoteNodeStorePtr;
+
+    /// \brief CPU shadow-graph node for gz-rendering-remote.
+    class GZ_RENDERING_REMOTE_VISIBLE RemoteNode :
+      public BaseNode<RemoteObject>
+    {
+      protected: RemoteNode();
+
+      public: virtual ~RemoteNode();
+
+      // Documentation inherited
+      public: virtual bool HasParent() const override;
+
+      // Documentation inherited
+      public: virtual NodePtr Parent() const override;
+
+      // Documentation inherited
+      public: virtual void Destroy() override;
+
+      // Documentation inherited
+      public: virtual math::Vector3d LocalScale() const override;
+
+      // Documentation inherited
+      public: virtual bool InheritScale() const override;
+
+      // Documentation inherited
+      public: virtual void SetInheritScale(bool _inherit) override;
+
+      // Documentation inherited
+      public: virtual void SetUserData(
+                  const std::string &_key, Variant _value) override;
+
+      /// \brief True if this node is a read-only mirror of an authoritative
+      /// `world/*` entity (created via SyncSceneMeta in overlay_client mode).
+      public: bool IsMirrored() const { return this->mirrored; }
+      public: void SetMirrored(bool _mirrored) { this->mirrored = _mirrored; }
+
+      /// \brief Remote entity ID if associated with a Gazebo entity.
+      public: uint64_t RemoteEntityId() const { return this->remoteEntityId; }
+      public: void SetRemoteEntityId(uint64_t _eid) { this->remoteEntityId = _eid; }
+
+      /// \brief Remote visual ID (for mirrored entities whose remote ID differs
+      /// from local ID).
+      public: uint64_t RemoteVisualId() const
+      {
+        return this->remoteVisualId != 0 ? this->remoteVisualId
+                                         : static_cast<uint64_t>(this->id);
+      }
+      public: void SetRemoteVisualId(uint64_t _vid) { this->remoteVisualId = _vid; }
+
+      /// \brief Set raw pose silently (used during mirror sync without marking dirty).
+      public: void SetMirroredLocalPose(const math::Pose3d &_pose);
+
+      // Documentation inherited
+      protected: virtual void SetLocalScaleImpl(
+                     const math::Vector3d &_scale) override;
+
+      // Documentation inherited
+      protected: virtual NodeStorePtr Children() const override;
+
+      // Documentation inherited
+      protected: virtual bool AttachChild(NodePtr _child) override;
+
+      // Documentation inherited
+      protected: virtual bool DetachChild(NodePtr _child) override;
+
+      // Documentation inherited
+      protected: virtual math::Pose3d RawLocalPose() const override;
+
+      // Documentation inherited
+      protected: virtual void SetRawLocalPose(
+                     const math::Pose3d &_pose) override;
+
+      protected: virtual void SetParent(RemoteNodePtr _parent);
+
+      protected: virtual void Load() override;
+
+      protected: virtual void Init() override;
+
+      protected: virtual void MarkNodeDirtyTransform(bool _reparent = false);
+
+      protected: virtual void MarkNodeDirtyCreate();
+
+      private: RemoteNodePtr SharedThis();
+
+      protected: std::weak_ptr<RemoteNode> parent;
+      protected: RemoteNodeStorePtr children;
+      protected: math::Pose3d localPose = math::Pose3d::Zero;
+      protected: math::Vector3d localScale = math::Vector3d::One;
+      protected: bool inheritScale = true;
+      protected: bool mirrored = false;
+      protected: uint64_t remoteEntityId = 0;
+      protected: uint64_t remoteVisualId = 0;
+
+      private: friend class RemoteVisual;
+      private: friend class RemoteScene;
+    };
+    }
+  }
+}
+
+#endif  // GZ_RENDERING_REMOTE_REMOTENODE_HH_

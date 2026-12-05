@@ -1,0 +1,223 @@
+/*
+ * Copyright (C) 2026 Open Source Robotics Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "gz/rendering/remote/RemoteProtocol.hh"
+
+using namespace gz::rendering::remote;
+
+/////////////////////////////////////////////////
+TEST(RemoteProtocolTest, HandshakeRoundTrip)
+{
+  HandshakeRequest req;
+  req.role = ClientRole::OverlayClient;
+  req.requested_capabilities = kCapRayTracing | kCapMaterialX;
+  req.supported_transports = kTransportShm | kTransportVideo;
+  req.client_name = "gz-gui-test";
+  req.asset_root_uris = {"/assets/a", "file:///assets/b"};
+
+  const auto bytes = Encode(req);
+  MsgHeader hdr;
+  ASSERT_TRUE(PeekMsgHeader(bytes.data(), bytes.size(), hdr));
+  EXPECT_EQ(kProtocolMagic, hdr.magic);
+  EXPECT_EQ(kProtocolVersion, hdr.version);
+  EXPECT_EQ(static_cast<uint16_t>(MsgType::HandshakeRequest), hdr.msg_type);
+
+  HandshakeRequest out;
+  ASSERT_TRUE(Decode(bytes.data(), bytes.size(), out));
+  EXPECT_EQ(req.role, out.role);
+  EXPECT_EQ(req.requested_capabilities, out.requested_capabilities);
+  EXPECT_EQ(req.supported_transports, out.supported_transports);
+  EXPECT_EQ(req.client_name, out.client_name);
+  EXPECT_EQ(req.asset_root_uris, out.asset_root_uris);
+
+  HandshakeReply rep;
+  rep.accepted = 1;
+  rep.authoritative_present = 1;
+  rep.client_id = 42;
+  rep.world_epoch = 7;
+  rep.capabilities_mask = kCapRayTable | kCapAreaLights;
+  rep.supported_transports = kTransportShm;
+  rep.gpu_uuid[0] = 0xAB;
+  rep.gpu_uuid[15] = 0xCD;
+  rep.backend_name = "ogre2-ref";
+
+  const auto rbytes = Encode(rep);
+  HandshakeReply repOut;
+  ASSERT_TRUE(Decode(rbytes.data(), rbytes.size(), repOut));
+  EXPECT_EQ(rep.client_id, repOut.client_id);
+  EXPECT_EQ(rep.world_epoch, repOut.world_epoch);
+  EXPECT_EQ(rep.authoritative_present, repOut.authoritative_present);
+  EXPECT_EQ(rep.gpu_uuid, repOut.gpu_uuid);
+  EXPECT_EQ(rep.backend_name, repOut.backend_name);
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteProtocolTest, SceneDeltaBatchWithExtensionsAndOverlays)
+{
+  SceneDeltaBatch batch;
+  batch.client_id = 5;
+  batch.namespace_prefix = "gui/5";
+  batch.world_epoch = 3;
+  batch.seq = 12;
+  batch.sim_time = 1.25;
+  batch.has_scene_config = true;
+  batch.scene_config.has_ambient = true;
+  batch.scene_config.ambient[0] = 0.5f;
+  batch.scene_config.properties.push_back(
+      PropertyKV::String(props::kHdriUri, "file:///sky.exr"));
+
+  MaterialUpsert mat;
+  mat.material_id = 100;
+  mat.name = "car_paint";
+  mat.metallic = 0.9f;
+  mat.roughness = 0.2f;
+  mat.albedo_map.asset_id = HashAssetUri64("file:///albedo.png");
+  mat.albedo_map.uri = "file:///albedo.png";
+  mat.albedo_map.kind = AssetKind::Texture2D;
+  mat.properties.push_back(PropertyKV::Float(props::kClearcoat, 0.8f));
+  mat.properties.push_back(PropertyKV::Float(props::kIor, 1.5f));
+  mat.properties.push_back(
+      PropertyKV::String(props::kMaterialXUri, "file:///paint.mtlx"));
+  batch.materials.push_back(mat);
+
+  NodeUpsert node;
+  node.node_id = 200;
+  node.parent_id = 0;
+  node.entity_id = 99;
+  node.name = "chassis_visual";
+  node.is_visual = true;
+  node.geom_kind = GeometryKind::MeshUri;
+  node.mesh_asset.uri = "file:///chassis.glb";
+  node.mesh_asset.kind = AssetKind::MeshGltf;
+  node.mesh_asset.asset_id = HashAssetUri64(node.mesh_asset.uri);
+  node.material_id = 100;
+  node.label = 7;
+  node.has_temperature = true;
+  node.temperature = 310.5f;
+  batch.nodes.push_back(node);
+
+  DynamicGeometryUpsert dg;
+  dg.geom_id = 300;
+  dg.parent_visual_id = 200;
+  dg.prim_type = DynamicPrimType::Lines;
+  dg.line_width = 2.0f;
+  dg.positions = {0.f, 0.f, 0.f, 1.f, 2.f, 3.f};
+  dg.colors = {1.f, 0.f, 0.f, 1.f, 0.f, 1.f, 0.f, 1.f};
+  batch.dynamic_geoms.push_back(dg);
+
+  VisualFlagsUpdate vf;
+  vf.visual_id = 200;
+  vf.entity_id = 99;
+  vf.mask_bits = kVisualFlagWireframe | kVisualFlagTransparency |
+                 kVisualFlagDepthCheck | kVisualFlagVisibilityMask;
+  vf.wireframe = true;
+  vf.transparency_override = 0.5f;
+  vf.depth_check_enabled = false;
+  vf.visibility_mask = 0x0Fu;
+  batch.visual_flags.push_back(vf);
+
+  SensorUpsert lidar;
+  lidar.sensor_id = 400;
+  lidar.kind = SensorKind::GpuRays;
+  lidar.h_count = 640;
+  lidar.v_count = 16;
+  lidar.has_ray_table = true;
+  lidar.ray_table.ray_count = 2;
+  lidar.ray_table.max_returns = 2;
+  lidar.ray_table.ray_dirs = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+  lidar.ray_table.ray_time_offsets_ns = {0, 1000};
+  batch.sensors.push_back(lidar);
+
+  batch.destroy_nodes = {501, 502};
+
+  const auto bytes = Encode(batch);
+  SceneDeltaBatch out;
+  ASSERT_TRUE(Decode(bytes.data(), bytes.size(), out));
+  EXPECT_EQ("gui/5", out.namespace_prefix);
+  EXPECT_EQ(12u, out.seq);
+  ASSERT_EQ(1u, out.materials.size());
+  EXPECT_EQ("car_paint", out.materials[0].name);
+  ASSERT_EQ(3u, out.materials[0].properties.size());
+  EXPECT_FLOAT_EQ(0.8f, out.materials[0].properties[0].vec_val[0]);
+  ASSERT_EQ(1u, out.nodes.size());
+  EXPECT_EQ("file:///chassis.glb", out.nodes[0].mesh_asset.uri);
+  EXPECT_EQ(7u, out.nodes[0].label);
+  EXPECT_FLOAT_EQ(310.5f, out.nodes[0].temperature);
+  ASSERT_EQ(1u, out.dynamic_geoms.size());
+  EXPECT_EQ(6u, out.dynamic_geoms[0].positions.size());
+  ASSERT_EQ(1u, out.visual_flags.size());
+  EXPECT_TRUE(out.visual_flags[0].wireframe);
+  EXPECT_FALSE(out.visual_flags[0].depth_check_enabled);
+  ASSERT_EQ(1u, out.sensors.size());
+  EXPECT_TRUE(out.sensors[0].has_ray_table);
+  EXPECT_EQ(2u, out.sensors[0].ray_table.ray_time_offsets_ns.size());
+  EXPECT_EQ(2u, out.destroy_nodes.size());
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteProtocolTest, SensorBatchRayPickAndBoundsRejection)
+{
+  SensorBatchTrigger trig;
+  trig.client_id = 2;
+  trig.world_epoch = 1;
+  trig.batch_seq = 9;
+  trig.sim_time = 2.5;
+  SensorTriggerItem it;
+  it.sensor_id = 77;
+  it.output_mask = kSensorOutRgb | kSensorOutDepth;
+  it.width = 320;
+  it.height = 240;
+  trig.items.push_back(it);
+
+  const auto tbytes = Encode(trig);
+  SensorBatchTrigger trigOut;
+  ASSERT_TRUE(Decode(tbytes.data(), tbytes.size(), trigOut));
+  ASSERT_EQ(1u, trigOut.items.size());
+  EXPECT_EQ(77u, trigOut.items[0].sensor_id);
+
+  SensorBatchResult res;
+  res.batch_seq = 9;
+  SensorResultItem ritem;
+  ritem.sensor_id = 77;
+  ritem.kind = SensorKind::RgbdCamera;
+  ritem.width = 2;
+  ritem.height = 1;
+  ritem.rgb_data = {10, 20, 30, 40, 50, 60};
+  ritem.depth_data = {1.25f, 3.5f};
+  ritem.intensity_data = {0.5f, 1.0f};
+  ritem.return_index_data = {0, 1};
+  ritem.semantic_id_data = {4, 5};
+  res.results.push_back(ritem);
+
+  const auto rbytes = Encode(res);
+  SensorBatchResult resOut;
+  ASSERT_TRUE(Decode(rbytes.data(), rbytes.size(), resOut));
+  ASSERT_EQ(1u, resOut.results.size());
+  EXPECT_EQ(ritem.rgb_data, resOut.results[0].rgb_data);
+  EXPECT_EQ(ritem.depth_data, resOut.results[0].depth_data);
+  EXPECT_EQ(ritem.semantic_id_data, resOut.results[0].semantic_id_data);
+
+  // Truncated buffer must fail cleanly
+  SensorBatchResult badOut;
+  EXPECT_FALSE(Decode(rbytes.data(), rbytes.size() / 2, badOut));
+  EXPECT_FALSE(Decode(rbytes.data(), 4, badOut));
+}

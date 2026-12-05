@@ -1,0 +1,1380 @@
+/*
+ * Copyright (C) 2026 Open Source Robotics Foundation
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ */
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <gz/common/Console.hh>
+
+#include "gz/rendering/remote/RemoteGeometry.hh"
+#include "gz/rendering/remote/RemoteLight.hh"
+#include "gz/rendering/remote/RemoteMaterial.hh"
+#include "gz/rendering/remote/RemoteNode.hh"
+#include "gz/rendering/remote/RemoteRayQuery.hh"
+#include "gz/rendering/remote/RemoteRenderEngine.hh"
+#include "gz/rendering/remote/RemoteRenderTarget.hh"
+#include "gz/rendering/remote/RemoteScene.hh"
+#include "gz/rendering/remote/RemoteSensor.hh"
+#include "gz/rendering/remote/RemoteStorage.hh"
+#include "gz/rendering/remote/RemoteTransport.hh"
+#include "gz/rendering/remote/RemoteVisual.hh"
+
+using namespace gz;
+using namespace rendering;
+
+class gz::rendering::RemoteScenePrivate
+{
+  public: RemoteVisualPtr rootVisual;
+  public: RemoteSensorStorePtr sensors;
+  public: RemoteVisualStorePtr visuals;
+  public: RemoteLightStorePtr lights;
+  public: RemoteMaterialMapPtr materials;
+
+  public: math::Color ambientLight{0.4f, 0.4f, 0.4f, 1.0f};
+  public: bool skyEnabled = false;
+  public: bool sceneConfigDirty = true;
+  public: std::vector<remote::PropertyKV> sceneExtProps;
+
+  public: mutable std::mutex dirtyMtx;
+  public: std::unordered_set<uint64_t> dirtyCreates;
+  public: std::unordered_set<uint64_t> dirtyTransforms;
+  public: std::unordered_set<uint64_t> dirtyReparents;
+  public: std::unordered_set<uint64_t> dirtyMaterials;
+  public: std::unordered_set<uint64_t> dirtyLights;
+  public: std::unordered_set<uint64_t> dirtySensors;
+  public: std::unordered_set<uint64_t> dirtyDynamicGeoms;
+  public: std::vector<remote::VisualFlagsUpdate> dirtyVisualFlags;
+
+  public: std::unordered_set<uint64_t> dirtyDestroyNodes;
+  public: std::unordered_set<uint64_t> dirtyDestroyLights;
+  public: std::unordered_set<uint64_t> dirtyDestroySensors;
+  public: std::unordered_set<uint64_t> dirtyDestroyMaterials;
+  public: std::unordered_set<uint64_t> dirtyDestroyDynamicGeoms;
+
+  public: std::unordered_set<uint64_t> syncedNodes;
+  public: std::unordered_map<uint64_t, std::weak_ptr<RemoteMaterial>>
+              materialsById;
+  public: std::unordered_map<uint64_t, std::weak_ptr<RemoteDynamicGeometry>>
+              dynamicGeoms;
+  public: std::unordered_map<uint64_t, RemoteVisualPtr> mirroredByRemoteVisualId;
+  public: std::unordered_map<uint64_t, RemoteVisualPtr> mirroredByEntityId;
+
+  public: std::atomic<uint64_t> nextDynGeomId{1};
+  public: std::atomic<uint64_t> deltaSeq{0};
+  public: std::atomic<uint64_t> sensorBatchSeq{0};
+  public: std::atomic<uint64_t> flushCount{0};
+  public: remote::SceneDeltaBatch lastFlushedBatch;
+
+  public: std::shared_ptr<remote::RemoteTransport::Publisher> deltaPub;
+  public: std::shared_ptr<std::atomic<bool>> aliveToken =
+              std::make_shared<std::atomic<bool>>(true);
+  public: uint64_t viewportSubId = 0;
+  public: mutable std::mutex cameraMapMtx;
+  public: std::unordered_map<uint64_t, std::weak_ptr<RemoteCamera>>
+              camerasById;
+
+  // Sensor batching accumulation
+  public: double activeBatchSimTime = 0.0;
+  public: std::vector<RemoteSensorPtr> queuedBatchSensors;
+};
+
+//////////////////////////////////////////////////
+RemoteScene::RemoteScene(unsigned int _id, const std::string &_name)
+  : BaseScene(_id, _name),
+    dataPtr(std::make_unique<RemoteScenePrivate>())
+{
+}
+
+//////////////////////////////////////////////////
+RemoteScene::~RemoteScene()
+{
+  if (this->dataPtr && this->dataPtr->aliveToken)
+    this->dataPtr->aliveToken->store(false, std::memory_order_release);
+  if (this->dataPtr && this->dataPtr->viewportSubId != 0u)
+  {
+    const uint64_t subId = this->dataPtr->viewportSubId;
+    this->dataPtr->viewportSubId = 0u;
+    if (auto *eng = RemoteRenderEngine::Instance())
+    {
+      if (auto transport = eng->Transport())
+        transport->UndeclareSubscriber(subId);
+    }
+  }
+  this->Fini();
+}
+
+//////////////////////////////////////////////////
+RemoteScenePtr RemoteScene::SharedThis()
+{
+  return std::dynamic_pointer_cast<RemoteScene>(this->shared_from_this());
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::Fini()
+{
+  BaseScene::Fini();
+}
+
+//////////////////////////////////////////////////
+RenderEngine *RemoteScene::Engine() const
+{
+  return RemoteRenderEngine::Instance();
+}
+
+//////////////////////////////////////////////////
+VisualPtr RemoteScene::RootVisual() const
+{
+  return this->dataPtr->rootVisual;
+}
+
+//////////////////////////////////////////////////
+math::Color RemoteScene::AmbientLight() const
+{
+  return this->dataPtr->ambientLight;
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::SetAmbientLight(const math::Color &_color)
+{
+  this->dataPtr->ambientLight = _color;
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->sceneConfigDirty = true;
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::SetBackgroundColor(const math::Color &_color)
+{
+  BaseScene::SetBackgroundColor(_color);
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->sceneConfigDirty = true;
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::SetSkyEnabled(bool _enabled)
+{
+  this->dataPtr->skyEnabled = _enabled;
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->sceneConfigDirty = true;
+}
+
+//////////////////////////////////////////////////
+bool RemoteScene::SkyEnabled() const
+{
+  return this->dataPtr->skyEnabled;
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::SetSceneExtensionProperty(const remote::PropertyKV &_prop)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  for (auto &kv : this->dataPtr->sceneExtProps)
+  {
+    if (kv.key == _prop.key)
+    {
+      kv = _prop;
+      this->dataPtr->sceneConfigDirty = true;
+      return;
+    }
+  }
+  this->dataPtr->sceneExtProps.push_back(_prop);
+  this->dataPtr->sceneConfigDirty = true;
+}
+
+//////////////////////////////////////////////////
+bool RemoteScene::LoadImpl()
+{
+  return true;
+}
+
+//////////////////////////////////////////////////
+bool RemoteScene::InitImpl()
+{
+  this->dataPtr->sensors = std::make_shared<RemoteSensorStore>();
+  this->dataPtr->visuals = std::make_shared<RemoteVisualStore>();
+  this->dataPtr->lights = std::make_shared<RemoteLightStore>();
+  this->dataPtr->materials = std::make_shared<RemoteMaterialMap>();
+
+  auto root = RemoteVisualPtr(new RemoteVisual());
+  this->InitObject(root, this->CreateObjectId(), "root");
+  this->dataPtr->rootVisual = root;
+  // Root visual is implicit (parent_id == 0 on wire), do not emit as create
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+    this->dataPtr->dirtyCreates.erase(static_cast<uint64_t>(root->Id()));
+  }
+
+  auto *eng = RemoteRenderEngine::Instance();
+  if (auto transport = eng->Transport())
+  {
+    if (transport->IsOpen())
+    {
+      this->dataPtr->deltaPub = transport->DeclarePublisher(
+          remote::topics::SceneDeltaPub(eng->SessionName()),
+          /*_blockOnCongestion=*/true);
+
+      auto alive = this->dataPtr->aliveToken;
+      std::weak_ptr<RemoteScene> weakSelf = this->SharedThis();
+      this->dataPtr->viewportSubId = transport->DeclareSubscriberWithId(
+          remote::topics::ViewportNotifyWildcard(eng->SessionName()),
+          [alive, weakSelf](const uint8_t *_data, size_t _len, bool)
+          {
+            if (!alive->load(std::memory_order_acquire))
+              return;
+            auto self = weakSelf.lock();
+            if (!self)
+              return;
+            self->OnViewportNotify(_data, _len);
+          });
+    }
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::OnViewportNotify(const uint8_t *_data, size_t _len)
+{
+  if (!this->dataPtr->aliveToken->load(std::memory_order_acquire))
+    return;
+
+  remote::ViewportFrameNotify notify;
+  if (!remote::Decode(_data, _len, notify))
+    return;
+
+  RemoteCameraPtr cam;
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->cameraMapMtx);
+    auto it = this->dataPtr->camerasById.find(notify.camera_id);
+    if (it != this->dataPtr->camerasById.end())
+      cam = it->second.lock();
+  }
+  if (cam)
+    cam->OnViewportFrameNotify(notify);
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::PreRender()
+{
+  // Let BaseScene run PreRender() on visuals, geometries, Grid/WireBox/Marker
+  // so their RemoteDynamicGeometry buffers update before we serialize deltas.
+  BaseScene::PreRender();
+  this->FlushSceneDeltas();
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::PostRender()
+{
+  BaseScene::PostRender();
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::Clear()
+{
+  BaseScene::Clear();
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->cameraMapMtx);
+    this->dataPtr->camerasById.clear();
+  }
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->mirroredByRemoteVisualId.clear();
+  this->dataPtr->mirroredByEntityId.clear();
+  this->dataPtr->syncedNodes.clear();
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::Destroy()
+{
+  this->dataPtr->aliveToken->store(false, std::memory_order_release);
+  if (this->dataPtr->viewportSubId != 0u)
+  {
+    const uint64_t subId = this->dataPtr->viewportSubId;
+    this->dataPtr->viewportSubId = 0u;
+    if (auto *eng = RemoteRenderEngine::Instance())
+    {
+      if (auto transport = eng->Transport())
+        transport->UndeclareSubscriber(subId);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->cameraMapMtx);
+    this->dataPtr->camerasById.clear();
+  }
+  this->dataPtr->deltaPub.reset();
+  BaseScene::Destroy();
+}
+
+//////////////////////////////////////////////////
+// Dirty-set recording
+//////////////////////////////////////////////////
+void RemoteScene::MarkNodeCreated(uint64_t _nodeId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyDestroyNodes.erase(_nodeId);
+  this->dataPtr->dirtyCreates.insert(_nodeId);
+}
+
+void RemoteScene::MarkNodeTransformDirty(uint64_t _nodeId, bool _reparent)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyTransforms.insert(_nodeId);
+  if (_reparent)
+    this->dataPtr->dirtyReparents.insert(_nodeId);
+}
+
+void RemoteScene::MarkNodeDestroyed(uint64_t _nodeId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyCreates.erase(_nodeId);
+  this->dataPtr->dirtyTransforms.erase(_nodeId);
+  this->dataPtr->dirtyReparents.erase(_nodeId);
+  if (this->dataPtr->syncedNodes.erase(_nodeId) > 0)
+    this->dataPtr->dirtyDestroyNodes.insert(_nodeId);
+}
+
+void RemoteScene::MarkMaterialDirty(uint64_t _matId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyDestroyMaterials.erase(_matId);
+  this->dataPtr->dirtyMaterials.insert(_matId);
+}
+
+void RemoteScene::MarkMaterialDestroyed(uint64_t _matId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyMaterials.erase(_matId);
+  this->dataPtr->materialsById.erase(_matId);
+  this->dataPtr->dirtyDestroyMaterials.insert(_matId);
+}
+
+void RemoteScene::MarkLightDirty(uint64_t _lightId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyDestroyLights.erase(_lightId);
+  this->dataPtr->dirtyLights.insert(_lightId);
+}
+
+void RemoteScene::MarkLightDestroyed(uint64_t _lightId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyLights.erase(_lightId);
+  this->dataPtr->dirtyDestroyLights.insert(_lightId);
+}
+
+void RemoteScene::MarkSensorDirty(uint64_t _sensorId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyDestroySensors.erase(_sensorId);
+  this->dataPtr->dirtySensors.insert(_sensorId);
+}
+
+void RemoteScene::MarkSensorDestroyed(uint64_t _sensorId)
+{
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->cameraMapMtx);
+    this->dataPtr->camerasById.erase(_sensorId);
+  }
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtySensors.erase(_sensorId);
+  this->dataPtr->dirtyDestroySensors.insert(_sensorId);
+}
+
+void RemoteScene::RegisterDynamicGeometry(
+    const std::shared_ptr<RemoteDynamicGeometry> &_geom)
+{
+  if (!_geom)
+    return;
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dynamicGeoms[_geom->Id()] = _geom;
+}
+
+void RemoteScene::MarkDynamicGeometryDirty(uint64_t _geomId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyDestroyDynamicGeoms.erase(_geomId);
+  this->dataPtr->dirtyDynamicGeoms.insert(_geomId);
+}
+
+void RemoteScene::MarkDynamicGeometryDestroyed(uint64_t _geomId)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyDynamicGeoms.erase(_geomId);
+  this->dataPtr->dynamicGeoms.erase(_geomId);
+  this->dataPtr->dirtyDestroyDynamicGeoms.insert(_geomId);
+}
+
+void RemoteScene::QueueVisualFlagsUpdate(
+    const remote::VisualFlagsUpdate &_flags)
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  this->dataPtr->dirtyVisualFlags.push_back(_flags);
+}
+
+uint64_t RemoteScene::NextDynamicGeomId()
+{
+  return this->dataPtr->nextDynGeomId.fetch_add(1, std::memory_order_relaxed);
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::FlushSceneDeltas()
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  remote::SceneDeltaBatch batch;
+
+  const uint64_t rootId = this->dataPtr->rootVisual
+      ? static_cast<uint64_t>(this->dataPtr->rootVisual->Id()) : 0ull;
+
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+
+    batch.client_id = eng->ClientId();
+    batch.namespace_prefix = eng->NamespacePrefix();
+    batch.world_epoch = eng->WorldEpoch();
+    batch.sim_time =
+        std::chrono::duration<double>(this->Time()).count();
+
+    if (this->dataPtr->sceneConfigDirty)
+    {
+      // Overlay clients must never overwrite the authoritative world's
+      // background color, ambient light, or sky settings.
+      if (!this->IsOverlayClient())
+      {
+        batch.has_scene_config = true;
+        batch.scene_config.has_ambient = true;
+        batch.scene_config.ambient[0] = this->dataPtr->ambientLight.R();
+        batch.scene_config.ambient[1] = this->dataPtr->ambientLight.G();
+        batch.scene_config.ambient[2] = this->dataPtr->ambientLight.B();
+        batch.scene_config.ambient[3] = this->dataPtr->ambientLight.A();
+        batch.scene_config.has_background = true;
+        const auto bg = this->BackgroundColor();
+        batch.scene_config.background[0] = bg.R();
+        batch.scene_config.background[1] = bg.G();
+        batch.scene_config.background[2] = bg.B();
+        batch.scene_config.background[3] = bg.A();
+        batch.scene_config.has_sky = true;
+        batch.scene_config.sky_enabled = this->dataPtr->skyEnabled ? 1u : 0u;
+        batch.scene_config.properties = this->dataPtr->sceneExtProps;
+      }
+      this->dataPtr->sceneConfigDirty = false;
+    }
+
+    // 1. Materials first so referencing visuals/dynamic geoms resolve cleanly
+    if (!this->dataPtr->dirtyMaterials.empty())
+    {
+      for (uint64_t matId : this->dataPtr->dirtyMaterials)
+      {
+        auto it = this->dataPtr->materialsById.find(matId);
+        if (it != this->dataPtr->materialsById.end())
+        {
+          if (auto mat = it->second.lock())
+            batch.materials.push_back(mat->ToWire());
+        }
+      }
+      this->dataPtr->dirtyMaterials.clear();
+    }
+
+    // 2. Created/updated visuals & nodes, ordered parents before children
+    if (!this->dataPtr->dirtyCreates.empty())
+    {
+      std::vector<std::pair<int, RemoteVisualPtr>> ordered;
+      ordered.reserve(this->dataPtr->dirtyCreates.size());
+      for (uint64_t nid : this->dataPtr->dirtyCreates)
+      {
+        if (nid == rootId)
+          continue;
+        auto vis = std::dynamic_pointer_cast<RemoteVisual>(
+            this->VisualById(static_cast<unsigned int>(nid)));
+        if (!vis || vis->IsMirrored())
+          continue;
+        int depth = 0;
+        NodePtr cur = vis->Parent();
+        while (cur && depth < 64)
+        {
+          ++depth;
+          cur = cur->Parent();
+        }
+        ordered.emplace_back(depth, vis);
+      }
+      std::sort(ordered.begin(), ordered.end(),
+          [](const auto &_a, const auto &_b)
+          {
+            if (_a.first != _b.first)
+              return _a.first < _b.first;
+            return _a.second->Id() < _b.second->Id();
+          });
+      for (const auto &entry : ordered)
+      {
+        remote::NodeUpsert nu = entry.second->ToNodeUpsert();
+        if (nu.parent_id == rootId)
+          nu.parent_id = 0;
+        batch.nodes.push_back(std::move(nu));
+        this->dataPtr->syncedNodes.insert(
+            static_cast<uint64_t>(entry.second->Id()));
+      }
+    }
+
+    // 3. Transform updates (skip nodes already emitted in batch.nodes)
+    for (uint64_t nid : this->dataPtr->dirtyTransforms)
+    {
+      if (nid == rootId || this->dataPtr->dirtyCreates.count(nid) > 0)
+        continue;
+      auto node = std::dynamic_pointer_cast<RemoteNode>(
+          this->NodeById(static_cast<unsigned int>(nid)));
+      if (!node || node->IsMirrored())
+        continue;
+      remote::TransformUpdate tu;
+      tu.node_id = nid;
+      if (auto p = node->Parent())
+      {
+        const uint64_t pid = static_cast<uint64_t>(p->Id());
+        tu.parent_id = (pid == rootId) ? 0ull : pid;
+      }
+      tu.reparent = (this->dataPtr->dirtyReparents.count(nid) > 0);
+      const math::Pose3d lp = node->LocalPose();
+      tu.local_pose.px = lp.Pos().X();
+      tu.local_pose.py = lp.Pos().Y();
+      tu.local_pose.pz = lp.Pos().Z();
+      tu.local_pose.qx = lp.Rot().X();
+      tu.local_pose.qy = lp.Rot().Y();
+      tu.local_pose.qz = lp.Rot().Z();
+      tu.local_pose.qw = lp.Rot().W();
+      const math::Vector3d sc = node->LocalScale();
+      tu.local_scale = {sc.X(), sc.Y(), sc.Z()};
+      batch.transforms.push_back(tu);
+    }
+    this->dataPtr->dirtyCreates.clear();
+    this->dataPtr->dirtyTransforms.clear();
+    this->dataPtr->dirtyReparents.clear();
+
+    // 4. Lights
+    for (uint64_t lid : this->dataPtr->dirtyLights)
+    {
+      auto light = std::dynamic_pointer_cast<RemoteLight>(
+          this->LightById(static_cast<unsigned int>(lid)));
+      if (!light || light->IsMirrored())
+        continue;
+      remote::LightUpsert lu = light->ToWire();
+      if (lu.parent_id == rootId)
+        lu.parent_id = 0;
+      batch.lights.push_back(std::move(lu));
+    }
+    this->dataPtr->dirtyLights.clear();
+
+    // 5. Sensors
+    for (uint64_t sid : this->dataPtr->dirtySensors)
+    {
+      auto sensor = std::dynamic_pointer_cast<RemoteSensor>(
+          this->SensorById(static_cast<unsigned int>(sid)));
+      if (!sensor || sensor->IsMirrored())
+        continue;
+      remote::SensorUpsert su = sensor->ToSensorUpsert();
+      if (su.parent_id == rootId)
+        su.parent_id = 0;
+      batch.sensors.push_back(std::move(su));
+    }
+    this->dataPtr->dirtySensors.clear();
+
+    // 6. Dynamic geometries
+    for (uint64_t gid : this->dataPtr->dirtyDynamicGeoms)
+    {
+      auto it = this->dataPtr->dynamicGeoms.find(gid);
+      if (it == this->dataPtr->dynamicGeoms.end())
+        continue;
+      if (auto dg = it->second.lock())
+        batch.dynamic_geoms.push_back(dg->ToWire());
+    }
+    this->dataPtr->dirtyDynamicGeoms.clear();
+
+    // 7. Visual flag updates
+    batch.visual_flags.swap(this->dataPtr->dirtyVisualFlags);
+
+    // 8. Destroys
+    batch.destroy_nodes.assign(
+        this->dataPtr->dirtyDestroyNodes.begin(),
+        this->dataPtr->dirtyDestroyNodes.end());
+    batch.destroy_lights.assign(
+        this->dataPtr->dirtyDestroyLights.begin(),
+        this->dataPtr->dirtyDestroyLights.end());
+    batch.destroy_sensors.assign(
+        this->dataPtr->dirtyDestroySensors.begin(),
+        this->dataPtr->dirtyDestroySensors.end());
+    batch.destroy_materials.assign(
+        this->dataPtr->dirtyDestroyMaterials.begin(),
+        this->dataPtr->dirtyDestroyMaterials.end());
+    batch.destroy_dynamic_geoms.assign(
+        this->dataPtr->dirtyDestroyDynamicGeoms.begin(),
+        this->dataPtr->dirtyDestroyDynamicGeoms.end());
+
+    this->dataPtr->dirtyDestroyNodes.clear();
+    this->dataPtr->dirtyDestroyLights.clear();
+    this->dataPtr->dirtyDestroySensors.clear();
+    this->dataPtr->dirtyDestroyMaterials.clear();
+    this->dataPtr->dirtyDestroyDynamicGeoms.clear();
+
+    if (batch.Empty())
+      return;
+
+    batch.seq = this->dataPtr->deltaSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+    this->dataPtr->lastFlushedBatch = batch;
+    this->dataPtr->flushCount.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Publish over blocking Zenoh channel if transport is connected
+  if (!this->dataPtr->deltaPub)
+  {
+    if (auto transport = eng->Transport())
+    {
+      if (transport->IsOpen())
+      {
+        this->dataPtr->deltaPub = transport->DeclarePublisher(
+            remote::topics::SceneDeltaPub(eng->SessionName()), true);
+      }
+    }
+  }
+  if (this->dataPtr->deltaPub)
+  {
+    const auto encoded = remote::Encode(batch);
+    this->dataPtr->deltaPub->Publish(encoded);
+  }
+}
+
+//////////////////////////////////////////////////
+remote::SceneDeltaBatch RemoteScene::LastFlushedBatch() const
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  return this->dataPtr->lastFlushedBatch;
+}
+
+uint64_t RemoteScene::FlushCount() const
+{
+  return this->dataPtr->flushCount.load(std::memory_order_acquire);
+}
+
+//////////////////////////////////////////////////
+// RemoteSceneInterface implementation
+//////////////////////////////////////////////////
+std::string RemoteScene::Role() const
+{
+  return RemoteRenderEngine::Instance()->RoleString();
+}
+
+bool RemoteScene::IsOverlayClient() const
+{
+  return RemoteRenderEngine::Instance()->Role() ==
+      remote::ClientRole::OverlayClient;
+}
+
+bool RemoteScene::AuthoritativePresent() const
+{
+  return RemoteRenderEngine::Instance()->AuthoritativePresent();
+}
+
+bool RemoteScene::IsRemoteConnected() const
+{
+  return RemoteRenderEngine::Instance()->IsConnected();
+}
+
+uint64_t RemoteScene::RemoteClientId() const
+{
+  return RemoteRenderEngine::Instance()->ClientId();
+}
+
+uint64_t RemoteScene::RemoteWorldEpoch() const
+{
+  return RemoteRenderEngine::Instance()->WorldEpoch();
+}
+
+std::string RemoteScene::NamespacePrefix() const
+{
+  return RemoteRenderEngine::Instance()->NamespacePrefix();
+}
+
+//////////////////////////////////////////////////
+bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
+{
+  _outMeta.clear();
+  auto *eng = RemoteRenderEngine::Instance();
+  eng->EnsureConnected(500);
+  auto transport = eng->Transport();
+  if (!transport || !transport->IsOpen())
+    return false;
+
+  remote::SceneMetaRequest req;
+  req.client_id = eng->ClientId();
+  req.known_epoch = eng->WorldEpoch();
+  req.since_seq = 0;
+
+  remote::SceneMetaReply rep;
+  if (!transport->CallSceneMeta(eng->SessionName(), req, rep, 3000))
+    return false;
+
+  _outMeta.reserve(rep.entries.size());
+  for (const auto &e : rep.entries)
+  {
+    remote::RemoteEntityMeta meta;
+    meta.entity_id = e.entity_id;
+    meta.visual_id = e.visual_id;
+    meta.parent_id = e.parent_id;
+    meta.name = e.name;
+    meta.world_pose = math::Pose3d(
+        e.world_pose.px, e.world_pose.py, e.world_pose.pz,
+        e.world_pose.qw, e.world_pose.qx, e.world_pose.qy, e.world_pose.qz);
+    meta.aabb_min.Set(e.aabb_min.x, e.aabb_min.y, e.aabb_min.z);
+    meta.aabb_max.Set(e.aabb_max.x, e.aabb_max.y, e.aabb_max.z);
+    meta.aabb = math::AxisAlignedBox(meta.aabb_min, meta.aabb_max);
+    meta.is_visual = e.is_visual;
+    meta.is_light = e.is_light;
+    _outMeta.push_back(meta);
+
+    if (!e.is_visual)
+      continue;
+
+    // Create or update lightweight local mirror visual (zero mesh/texture IPC)
+    RemoteVisualPtr vis;
+    {
+      std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+      auto it = this->dataPtr->mirroredByRemoteVisualId.find(e.visual_id);
+      if (it != this->dataPtr->mirroredByRemoteVisualId.end())
+        vis = it->second;
+    }
+
+    if (!vis)
+    {
+      vis = RemoteVisualPtr(new RemoteVisual());
+      vis->SetMirrored(true);
+      vis->SetRemoteVisualId(e.visual_id);
+      vis->SetRemoteEntityId(e.entity_id);
+      const unsigned int localId = this->CreateObjectId();
+      const std::string localName =
+          e.name.empty() ? ("mirror_" + std::to_string(e.visual_id)) : e.name;
+      this->InitObject(vis, localId, localName);
+      if (e.entity_id != 0)
+        vis->SetUserData("gazebo-entity", e.entity_id);
+      this->RegisterVisual(vis);
+      if (this->dataPtr->rootVisual)
+        this->dataPtr->rootVisual->AddChild(vis);
+
+      std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+      this->dataPtr->mirroredByRemoteVisualId[e.visual_id] = vis;
+      if (e.entity_id != 0)
+        this->dataPtr->mirroredByEntityId[e.entity_id] = vis;
+    }
+    vis->SetMirroredLocalPose(meta.world_pose);
+    vis->SetCachedBoundingBox(meta.aabb);
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::SetRemoteVisualFlags(
+    uint64_t _id,
+    bool _byEntityId,
+    bool _setVisibilityMask, uint32_t _visibilityMask,
+    bool _setDepthCheck, bool _depthCheck,
+    bool _setWireframe, bool _wireframe,
+    bool _setTransparency, float _transparency,
+    bool _setVisible, bool _visible)
+{
+  remote::VisualFlagsUpdate f;
+  if (_byEntityId)
+    f.entity_id = _id;
+  else
+    f.visual_id = _id;
+
+  if (_setVisibilityMask)
+  {
+    f.mask_bits |= remote::kVisualFlagVisibilityMask;
+    f.visibility_mask = _visibilityMask;
+  }
+  if (_setDepthCheck)
+  {
+    f.mask_bits |= remote::kVisualFlagDepthCheck;
+    f.depth_check_enabled = _depthCheck;
+  }
+  if (_setWireframe)
+  {
+    f.mask_bits |= remote::kVisualFlagWireframe;
+    f.wireframe = _wireframe;
+  }
+  if (_setTransparency)
+  {
+    f.mask_bits |= remote::kVisualFlagTransparency;
+    f.transparency_override = _transparency;
+  }
+  if (_setVisible)
+  {
+    f.mask_bits |= remote::kVisualFlagVisible;
+    f.visible = _visible;
+  }
+  if (f.mask_bits != 0)
+    this->QueueVisualFlagsUpdate(f);
+}
+
+//////////////////////////////////////////////////
+// Batched & Single Sensor Execution
+//////////////////////////////////////////////////
+void RemoteScene::BeginSensorBatch(double _simTimeSec)
+{
+  this->dataPtr->activeBatchSimTime = _simTimeSec;
+  this->dataPtr->queuedBatchSensors.clear();
+}
+
+void RemoteScene::QueueSensorForBatch(const SensorPtr &_sensor)
+{
+  if (auto rs = std::dynamic_pointer_cast<RemoteSensor>(_sensor))
+  {
+    if (!rs->IsRemoteViewportCamera())
+      this->dataPtr->queuedBatchSensors.push_back(rs);
+  }
+}
+
+bool RemoteScene::FlushSensorBatch()
+{
+  if (this->dataPtr->queuedBatchSensors.empty())
+    return true;
+
+  std::vector<std::string> names;
+  names.reserve(this->dataPtr->queuedBatchSensors.size());
+  for (const auto &s : this->dataPtr->queuedBatchSensors)
+    if (s) names.push_back(s->Name());
+  this->dataPtr->queuedBatchSensors.clear();
+
+  const auto dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(this->dataPtr->activeBatchSimTime));
+  return this->ExecuteSensorBatch(dur, names);
+}
+
+bool RemoteScene::ExecuteSensorBatch(
+    std::chrono::steady_clock::duration _simTime,
+    const std::vector<std::string> &_sensorNames)
+{
+  this->SetTime(_simTime);
+  this->FlushSceneDeltas();
+
+  auto *eng = RemoteRenderEngine::Instance();
+  auto transport = eng->Transport();
+  if (!transport || !transport->IsOpen())
+    return false;
+
+  std::unordered_map<uint64_t, RemoteSensorPtr> targetSensors;
+  if (_sensorNames.empty())
+  {
+    if (this->dataPtr->sensors)
+    {
+      for (unsigned int i = 0; i < this->dataPtr->sensors->Size(); ++i)
+      {
+        auto rs = std::dynamic_pointer_cast<RemoteSensor>(
+            this->dataPtr->sensors->GetByIndex(i));
+        if (rs && !rs->IsRemoteViewportCamera())
+          targetSensors[static_cast<uint64_t>(rs->Id())] = rs;
+      }
+    }
+  }
+  else
+  {
+    for (const auto &sname : _sensorNames)
+    {
+      auto rs = std::dynamic_pointer_cast<RemoteSensor>(
+          this->SensorByName(sname));
+      if (rs && !rs->IsRemoteViewportCamera())
+        targetSensors[static_cast<uint64_t>(rs->Id())] = rs;
+    }
+  }
+
+  if (targetSensors.empty())
+    return true;
+
+  remote::SensorBatchTrigger trig;
+  trig.client_id = eng->ClientId();
+  trig.world_epoch = eng->WorldEpoch();
+  trig.batch_seq =
+      this->dataPtr->sensorBatchSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+  trig.sim_time = std::chrono::duration<double>(_simTime).count();
+  trig.items.reserve(targetSensors.size());
+  for (const auto &[sid, rs] : targetSensors)
+    trig.items.push_back(rs->ToTriggerItem());
+
+  remote::SensorBatchResult res;
+  if (!transport->CallSensorBatch(eng->SessionName(), trig, res, 10000))
+    return false;
+
+  for (const auto &item : res.results)
+  {
+    auto it = targetSensors.find(item.sensor_id);
+    if (it != targetSensors.end() && it->second)
+      it->second->ApplyBatchResult(item);
+  }
+  return true;
+}
+
+bool RemoteScene::ExecuteSingleSensor(RemoteSensor *_sensor)
+{
+  if (!_sensor)
+    return false;
+  this->FlushSceneDeltas();
+
+  auto *eng = RemoteRenderEngine::Instance();
+  auto transport = eng->Transport();
+  if (!transport || !transport->IsOpen())
+    return false;
+
+  remote::SensorBatchTrigger trig;
+  trig.client_id = eng->ClientId();
+  trig.world_epoch = eng->WorldEpoch();
+  trig.batch_seq =
+      this->dataPtr->sensorBatchSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+  trig.sim_time = std::chrono::duration<double>(this->Time()).count();
+  trig.items.push_back(_sensor->ToTriggerItem());
+
+  remote::SensorBatchResult res;
+  if (!transport->CallSensorBatch(eng->SessionName(), trig, res, 10000))
+    return false;
+
+  for (const auto &item : res.results)
+  {
+    if (item.sensor_id == static_cast<uint64_t>(_sensor->Id()))
+    {
+      _sensor->ApplyBatchResult(item);
+      return true;
+    }
+  }
+  return false;
+}
+
+//////////////////////////////////////////////////
+// RayPick & ViewportConfig RPCs
+//////////////////////////////////////////////////
+bool RemoteScene::PerformRayPick(
+    const remote::RayPickRequest &_req, remote::RayPickReply &_rep)
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  auto transport = eng->Transport();
+  if (!transport || !transport->IsOpen())
+    return false;
+  return transport->CallRayPick(eng->SessionName(), _req, _rep, 3000);
+}
+
+bool RemoteScene::ConfigureRemoteViewport(
+    const remote::ViewportConfig &_cfg, remote::ViewportConfigReply &_rep)
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  eng->EnsureConnected(500);
+  auto transport = eng->Transport();
+  if (!transport || !transport->IsOpen())
+    return false;
+  return transport->CallViewportConfig(eng->SessionName(), _cfg, _rep, 3000);
+}
+
+VisualPtr RemoteScene::FindVisualByRemoteIdOrEntity(
+    uint64_t _visualId, uint64_t _entityId, const std::string &_name) const
+{
+  if (_visualId != 0)
+  {
+    {
+      std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+      auto it = this->dataPtr->mirroredByRemoteVisualId.find(_visualId);
+      if (it != this->dataPtr->mirroredByRemoteVisualId.end())
+        return it->second;
+    }
+    if (auto v = this->VisualById(static_cast<unsigned int>(_visualId)))
+      return v;
+  }
+  if (_entityId != 0)
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+    auto it = this->dataPtr->mirroredByEntityId.find(_entityId);
+    if (it != this->dataPtr->mirroredByEntityId.end())
+      return it->second;
+  }
+  if (!_name.empty())
+  {
+    if (auto v = this->VisualByName(_name))
+      return v;
+  }
+  return nullptr;
+}
+
+VisualPtr RemoteScene::VisualAt(
+    const CameraPtr &_camera, const math::Vector2i &_mousePos)
+{
+  if (!_camera)
+    return nullptr;
+  this->FlushSceneDeltas();
+
+  const unsigned int w = _camera->ImageWidth();
+  const unsigned int h = _camera->ImageHeight();
+  if (w == 0 || h == 0)
+    return nullptr;
+
+  remote::RayPickRequest req;
+  req.client_id = this->RemoteClientId();
+  req.camera_id = static_cast<uint64_t>(_camera->Id());
+  req.u = static_cast<float>(_mousePos.X()) / static_cast<float>(w);
+  req.v = static_cast<float>(_mousePos.Y()) / static_cast<float>(h);
+  req.visibility_mask = _camera->VisibilityMask();
+  req.use_explicit_ray = false;
+
+  remote::RayPickReply rep;
+  if (!this->PerformRayPick(req, rep) || !rep.hit)
+    return nullptr;
+
+  return this->FindVisualByRemoteIdOrEntity(
+      rep.visual_id, rep.entity_id, rep.visual_name);
+}
+
+//////////////////////////////////////////////////
+// Stores & Factory Methods
+//////////////////////////////////////////////////
+LightStorePtr RemoteScene::Lights() const { return this->dataPtr->lights; }
+SensorStorePtr RemoteScene::Sensors() const { return this->dataPtr->sensors; }
+VisualStorePtr RemoteScene::Visuals() const { return this->dataPtr->visuals; }
+MaterialMapPtr RemoteScene::Materials() const { return this->dataPtr->materials; }
+
+bool RemoteScene::InitObject(
+    RemoteObjectPtr _object, unsigned int _id, const std::string &_name)
+{
+  _object->id = _id;
+  _object->name = _name;
+  _object->scene = this->SharedThis();
+  _object->Load();
+  _object->Init();
+  return true;
+}
+
+VisualPtr RemoteScene::CreateVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteVisualPtr(new RemoteVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+ArrowVisualPtr RemoteScene::CreateArrowVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteArrowVisualPtr(new RemoteArrowVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+AxisVisualPtr RemoteScene::CreateAxisVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteAxisVisualPtr(new RemoteAxisVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+GizmoVisualPtr RemoteScene::CreateGizmoVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteGizmoVisualPtr(new RemoteGizmoVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+COMVisualPtr RemoteScene::CreateCOMVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteCOMVisualPtr(new RemoteCOMVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+InertiaVisualPtr RemoteScene::CreateInertiaVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteInertiaVisualPtr(new RemoteInertiaVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+JointVisualPtr RemoteScene::CreateJointVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteJointVisualPtr(new RemoteJointVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+LightVisualPtr RemoteScene::CreateLightVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteLightVisualPtr(new RemoteLightVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+LidarVisualPtr RemoteScene::CreateLidarVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteLidarVisualPtr(new RemoteLidarVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+FrustumVisualPtr RemoteScene::CreateFrustumVisualImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto vis = RemoteFrustumVisualPtr(new RemoteFrustumVisual());
+  this->InitObject(vis, _id, _name);
+  this->MarkNodeCreated(static_cast<uint64_t>(_id));
+  return vis;
+}
+
+DirectionalLightPtr RemoteScene::CreateDirectionalLightImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto l = RemoteDirectionalLightPtr(new RemoteDirectionalLight());
+  this->InitObject(l, _id, _name);
+  return l;
+}
+
+PointLightPtr RemoteScene::CreatePointLightImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto l = RemotePointLightPtr(new RemotePointLight());
+  this->InitObject(l, _id, _name);
+  return l;
+}
+
+SpotLightPtr RemoteScene::CreateSpotLightImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto l = RemoteSpotLightPtr(new RemoteSpotLight());
+  this->InitObject(l, _id, _name);
+  return l;
+}
+
+CameraPtr RemoteScene::CreateCameraImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto cam = RemoteCameraPtr(new RemoteCamera());
+  this->InitObject(cam, _id, _name);
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->cameraMapMtx);
+    this->dataPtr->camerasById[static_cast<uint64_t>(_id)] = cam;
+  }
+  return cam;
+}
+
+DepthCameraPtr RemoteScene::CreateDepthCameraImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto cam = RemoteDepthCameraPtr(new RemoteDepthCamera());
+  this->InitObject(cam, _id, _name);
+  return cam;
+}
+
+ThermalCameraPtr RemoteScene::CreateThermalCameraImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto cam = RemoteThermalCameraPtr(new RemoteThermalCamera());
+  this->InitObject(cam, _id, _name);
+  return cam;
+}
+
+WideAngleCameraPtr RemoteScene::CreateWideAngleCameraImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto cam = RemoteWideAngleCameraPtr(new RemoteWideAngleCamera());
+  this->InitObject(cam, _id, _name);
+  return cam;
+}
+
+BoundingBoxCameraPtr RemoteScene::CreateBoundingBoxCameraImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto cam = RemoteBoundingBoxCameraPtr(new RemoteBoundingBoxCamera());
+  this->InitObject(cam, _id, _name);
+  return cam;
+}
+
+SegmentationCameraPtr RemoteScene::CreateSegmentationCameraImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto cam = RemoteSegmentationCameraPtr(new RemoteSegmentationCamera());
+  this->InitObject(cam, _id, _name);
+  return cam;
+}
+
+GpuRaysPtr RemoteScene::CreateGpuRaysImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto rays = RemoteGpuRaysPtr(new RemoteGpuRays());
+  this->InitObject(rays, _id, _name);
+  return rays;
+}
+
+GeometryPtr RemoteScene::CreatePrimitiveGeometry(
+    unsigned int _id, const std::string &_name, remote::GeometryKind _kind)
+{
+  auto geom = RemoteGeometryPtr(new RemoteGeometry());
+  geom->SetWireGeometryKind(_kind);
+  this->InitObject(geom, _id, _name);
+  return geom;
+}
+
+GeometryPtr RemoteScene::CreateBoxImpl(
+    unsigned int _id, const std::string &_name)
+{
+  return this->CreatePrimitiveGeometry(_id, _name, remote::GeometryKind::Box);
+}
+
+GeometryPtr RemoteScene::CreateConeImpl(
+    unsigned int _id, const std::string &_name)
+{
+  return this->CreatePrimitiveGeometry(_id, _name, remote::GeometryKind::Cone);
+}
+
+GeometryPtr RemoteScene::CreateCylinderImpl(
+    unsigned int _id, const std::string &_name)
+{
+  return this->CreatePrimitiveGeometry(
+      _id, _name, remote::GeometryKind::Cylinder);
+}
+
+GeometryPtr RemoteScene::CreatePlaneImpl(
+    unsigned int _id, const std::string &_name)
+{
+  return this->CreatePrimitiveGeometry(_id, _name, remote::GeometryKind::Plane);
+}
+
+GeometryPtr RemoteScene::CreateSphereImpl(
+    unsigned int _id, const std::string &_name)
+{
+  return this->CreatePrimitiveGeometry(_id, _name, remote::GeometryKind::Sphere);
+}
+
+MeshPtr RemoteScene::CreateMeshImpl(
+    unsigned int _id, const std::string &_name, const MeshDescriptor &_desc)
+{
+  auto mesh = RemoteMeshPtr(new RemoteMesh());
+  this->InitObject(mesh, _id, _name);
+  mesh->LoadFromDescriptor(_desc);
+  return mesh;
+}
+
+CapsulePtr RemoteScene::CreateCapsuleImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto cap = RemoteCapsulePtr(new RemoteCapsule());
+  this->InitObject(cap, _id, _name);
+  return cap;
+}
+
+HeightmapPtr RemoteScene::CreateHeightmapImpl(
+    unsigned int _id, const std::string &_name,
+    const HeightmapDescriptor &_desc)
+{
+  auto hm = RemoteHeightmapPtr(new RemoteHeightmap(_desc));
+  this->InitObject(hm, _id, _name);
+  return hm;
+}
+
+GridPtr RemoteScene::CreateGridImpl(unsigned int _id, const std::string &_name)
+{
+  auto g = RemoteGridPtr(new RemoteGrid());
+  this->InitObject(g, _id, _name);
+  return g;
+}
+
+MarkerPtr RemoteScene::CreateMarkerImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto m = RemoteMarkerPtr(new RemoteMarker());
+  this->InitObject(m, _id, _name);
+  return m;
+}
+
+WireBoxPtr RemoteScene::CreateWireBoxImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto wb = RemoteWireBoxPtr(new RemoteWireBox());
+  this->InitObject(wb, _id, _name);
+  return wb;
+}
+
+TextPtr RemoteScene::CreateTextImpl(unsigned int _id, const std::string &_name)
+{
+  auto t = RemoteTextPtr(new RemoteText());
+  this->InitObject(t, _id, _name);
+  return t;
+}
+
+MaterialPtr RemoteScene::CreateMaterialImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto mat = RemoteMaterialPtr(new RemoteMaterial());
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+    this->dataPtr->materialsById[static_cast<uint64_t>(_id)] = mat;
+  }
+  this->InitObject(mat, _id, _name);
+  return mat;
+}
+
+RenderTexturePtr RemoteScene::CreateRenderTextureImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto rt = RemoteRenderTexturePtr(new RemoteRenderTexture());
+  this->InitObject(rt, _id, _name);
+  return rt;
+}
+
+RenderWindowPtr RemoteScene::CreateRenderWindowImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto rw = RemoteRenderWindowPtr(new RemoteRenderWindow());
+  this->InitObject(rw, _id, _name);
+  return rw;
+}
+
+RayQueryPtr RemoteScene::CreateRayQueryImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto rq = RemoteRayQueryPtr(new RemoteRayQuery());
+  this->InitObject(rq, _id, _name);
+  return rq;
+}
+
+ParticleEmitterPtr RemoteScene::CreateParticleEmitterImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto pe = RemoteParticleEmitterPtr(new RemoteParticleEmitter());
+  this->InitObject(pe, _id, _name);
+  return pe;
+}
+
+ProjectorPtr RemoteScene::CreateProjectorImpl(
+    unsigned int _id, const std::string &_name)
+{
+  auto p = RemoteProjectorPtr(new RemoteProjector());
+  this->InitObject(p, _id, _name);
+  return p;
+}

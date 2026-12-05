@@ -29,7 +29,7 @@ using namespace rendering;
 GZ_ENUM(graphicsAPIIface, GraphicsAPI,
     GraphicsAPI::GRAPHICS_API_BEGIN,
     GraphicsAPI::GRAPHICS_API_END,
-    "UNKNOWN", "OPENGL", "DIRECT3D11", "VULKAN", "METAL")
+    "UNKNOWN", "OPENGL", "DIRECT3D11", "VULKAN", "METAL", "REMOTE")
 
 //////////////////////////////////////////////////
 std::string GraphicsAPIUtils::Str(GraphicsAPI _e)

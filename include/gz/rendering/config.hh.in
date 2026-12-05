@@ -35,6 +35,7 @@
 #cmakedefine GZ_RENDERING_HAVE_OGRE 1
 #cmakedefine GZ_RENDERING_HAVE_OGRE2 1
 #cmakedefine GZ_RENDERING_HAVE_VULKAN 1
+#cmakedefine GZ_RENDERING_HAVE_REMOTE 1
 
 // \todo(anyone) remove on tock
 #ifndef HAVE_OGRE
@@ -42,6 +43,9 @@
 #endif
 #ifndef HAVE_OGRE2
 #define HAVE_OGRE2 GZ_RENDERING_HAVE_OGRE2
+#endif
+#ifndef HAVE_REMOTE
+#define HAVE_REMOTE GZ_RENDERING_HAVE_REMOTE
 #endif
 
 #endif

@@ -51,6 +51,9 @@ namespace gz
       /// \brief Metal graphics interface
       METAL = 4,
 
+      /// \brief Remote out-of-process render engine interface
+      REMOTE = 5,
+
       /// \internal
       /// \brief Indicator used to create an iterator over the
       /// enum. Do not use this.

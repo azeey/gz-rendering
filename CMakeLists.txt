@@ -155,6 +155,38 @@ if (UNIX AND NOT APPLE)
   endif()
 endif()
 
+#--------------------------------------
+# Find zenohc for the remote proxy render engine
+set(_gz_remote_pixi_hint "${CMAKE_CURRENT_SOURCE_DIR}/../../.pixi/envs/default")
+find_package(zenohc QUIET
+  HINTS
+    ${CMAKE_PREFIX_PATH}
+    "${_gz_remote_pixi_hint}"
+    "$ENV{CONDA_PREFIX}"
+)
+if (NOT zenohc_FOUND)
+  find_path(ZENOHC_INCLUDE_DIR zenoh.h
+    HINTS ${CMAKE_PREFIX_PATH} "${_gz_remote_pixi_hint}" "$ENV{CONDA_PREFIX}"
+    PATH_SUFFIXES include)
+  find_library(ZENOHC_LIBRARY NAMES zenohc
+    HINTS ${CMAKE_PREFIX_PATH} "${_gz_remote_pixi_hint}" "$ENV{CONDA_PREFIX}"
+    PATH_SUFFIXES lib lib64)
+  if (ZENOHC_INCLUDE_DIR AND ZENOHC_LIBRARY)
+    add_library(zenohc::lib UNKNOWN IMPORTED GLOBAL)
+    set_target_properties(zenohc::lib PROPERTIES
+      IMPORTED_LOCATION "${ZENOHC_LIBRARY}"
+      INTERFACE_INCLUDE_DIRECTORIES "${ZENOHC_INCLUDE_DIR}")
+    set(zenohc_FOUND TRUE)
+  endif()
+endif()
+
+if (zenohc_FOUND)
+  set(GZ_RENDERING_HAVE_REMOTE TRUE)
+  message(STATUS "Found zenohc - enabling gz-rendering [remote] component")
+else()
+  message(STATUS "zenohc not found - skipping gz-rendering [remote] component")
+endif()
+
 # Plugin install dirs
 set(GZ_RENDERING_ENGINE_RELATIVE_INSTALL_DIR
   ${GZ_LIB_INSTALL_DIR}/gz-${GZ_DESIGNATION}/engine-plugins
@@ -188,6 +220,10 @@ endif()
 
 if (GZ_RENDERING_HAVE_OGRE2)
   list(APPEND RENDERING_COMPONENTS ogre2)
+endif()
+
+if (GZ_RENDERING_HAVE_REMOTE)
+  list(APPEND RENDERING_COMPONENTS remote)
 endif()
 
 configure_file("${PROJECT_SOURCE_DIR}/cppcheck.suppress.in"
