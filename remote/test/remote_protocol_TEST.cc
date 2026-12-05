@@ -221,3 +221,73 @@ TEST(RemoteProtocolTest, SensorBatchRayPickAndBoundsRejection)
   EXPECT_FALSE(Decode(rbytes.data(), rbytes.size() / 2, badOut));
   EXPECT_FALSE(Decode(rbytes.data(), 4, badOut));
 }
+
+/////////////////////////////////////////////////
+TEST(RemoteProtocolTest, RendererSettingsRoundTripAndWireLayout)
+{
+  EXPECT_EQ("gz/render/v2/demo/rpc/renderer_settings",
+            topics::RendererSettingsQuery("demo"));
+
+  RendererSettingsRequest req;
+  req.op = static_cast<uint8_t>(RendererSettingsOp::SetFeatures);
+  req.quality_tier = static_cast<uint8_t>(QualityTier::Ultra);
+  req.feature_mask = kFeatureIbl | kFeatureSsao | kFeatureGi;
+  req.feature_values = kFeatureIbl | kFeatureGi;
+  req.has_exposure_ev = 1;
+  req.exposure_ev = -0.75f;
+  req.has_ibl_intensity = 1;
+  req.ibl_intensity = 1.4f;
+
+  const auto reqBytes = Encode(req);
+  // 16-byte MsgHeader + 20-byte fixed body = 36 bytes
+  ASSERT_EQ(36u, reqBytes.size());
+
+  MsgHeader hdr;
+  ASSERT_TRUE(PeekMsgHeader(reqBytes.data(), reqBytes.size(), hdr));
+  EXPECT_EQ(static_cast<uint16_t>(MsgType::RendererSettingsRequest),
+            hdr.msg_type);
+  EXPECT_EQ(20u, hdr.payload_bytes);
+
+  RendererSettingsRequest reqOut;
+  ASSERT_TRUE(Decode(reqBytes.data(), reqBytes.size(), reqOut));
+  EXPECT_EQ(req.op, reqOut.op);
+  EXPECT_EQ(req.quality_tier, reqOut.quality_tier);
+  EXPECT_EQ(req.feature_mask, reqOut.feature_mask);
+  EXPECT_EQ(req.feature_values, reqOut.feature_values);
+  EXPECT_EQ(req.has_exposure_ev, reqOut.has_exposure_ev);
+  EXPECT_FLOAT_EQ(req.exposure_ev, reqOut.exposure_ev);
+  EXPECT_EQ(req.has_ibl_intensity, reqOut.has_ibl_intensity);
+  EXPECT_FLOAT_EQ(req.ibl_intensity, reqOut.ibl_intensity);
+  EXPECT_FALSE(Decode(reqBytes.data(), reqBytes.size() - 1, reqOut));
+
+  RendererSettingsReply rep;
+  rep.ok = 1;
+  rep.error = "";
+  rep.current.quality_tier = static_cast<uint8_t>(QualityTier::Ultra);
+  rep.current.enabled_features =
+      kFeatureIbl | kFeatureBloom | kFeatureAgx | kFeatureShadows | kFeatureGi;
+  rep.current.supported_features =
+      kFeatureIbl | kFeatureSsao | kFeatureBloom | kFeatureAgx |
+      kFeatureShadows | kFeatureMsaa | kFeatureGi | kFeatureExposure |
+      kFeatureIblIntensity | kFeatureQualityTiers;
+  rep.current.exposure_ev = -0.75f;
+  rep.current.ibl_intensity = 1.4f;
+  rep.current.backend_name = "Bevy 0.20";
+
+  const auto repBytes = Encode(rep);
+  ASSERT_TRUE(PeekMsgHeader(repBytes.data(), repBytes.size(), hdr));
+  EXPECT_EQ(static_cast<uint16_t>(MsgType::RendererSettingsReply),
+            hdr.msg_type);
+
+  RendererSettingsReply repOut;
+  ASSERT_TRUE(Decode(repBytes.data(), repBytes.size(), repOut));
+  EXPECT_EQ(1u, repOut.ok);
+  EXPECT_EQ("", repOut.error);
+  EXPECT_EQ(rep.current.quality_tier, repOut.current.quality_tier);
+  EXPECT_EQ(rep.current.enabled_features, repOut.current.enabled_features);
+  EXPECT_EQ(rep.current.supported_features, repOut.current.supported_features);
+  EXPECT_FLOAT_EQ(rep.current.exposure_ev, repOut.current.exposure_ev);
+  EXPECT_FLOAT_EQ(rep.current.ibl_intensity, repOut.current.ibl_intensity);
+  EXPECT_EQ("Bevy 0.20", repOut.current.backend_name);
+  EXPECT_FALSE(Decode(repBytes.data(), repBytes.size() - 1, repOut));
+}

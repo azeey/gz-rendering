@@ -202,6 +202,70 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
         return true;
       }));
 
+  // Mock RendererSettingsQueryable maintaining live server-side settings state
+  remote::RendererSettings mockSettings;
+  mockSettings.quality_tier = static_cast<uint8_t>(remote::QualityTier::High);
+  mockSettings.supported_features =
+      remote::kFeatureIbl | remote::kFeatureSsao | remote::kFeatureBloom |
+      remote::kFeatureAgx | remote::kFeatureShadows | remote::kFeatureMsaa |
+      remote::kFeatureGi | remote::kFeatureExposure |
+      remote::kFeatureIblIntensity | remote::kFeatureQualityTiers;
+  mockSettings.enabled_features =
+      remote::kFeatureIbl | remote::kFeatureSsao | remote::kFeatureBloom |
+      remote::kFeatureAgx | remote::kFeatureShadows;
+  mockSettings.exposure_ev = 0.0f;
+  mockSettings.ibl_intensity = 1.0f;
+  mockSettings.backend_name = "mock-v2-server";
+  const remote::RendererSettings defaultMockSettings = mockSettings;
+
+  ASSERT_TRUE(server.DeclareQueryable(
+      remote::topics::RendererSettingsQuery(session),
+      [&mockSettings, defaultMockSettings](
+          const uint8_t *_data, size_t _len, std::vector<uint8_t> &_rep)
+      {
+        remote::RendererSettingsRequest req;
+        if (!remote::Decode(_data, _len, req))
+          return false;
+        if (req.op == static_cast<uint8_t>(remote::RendererSettingsOp::SetTier))
+        {
+          mockSettings.quality_tier = req.quality_tier;
+          if (req.quality_tier ==
+              static_cast<uint8_t>(remote::QualityTier::Low))
+          {
+            mockSettings.enabled_features = remote::kFeatureAgx;
+          }
+          else if (req.quality_tier ==
+                   static_cast<uint8_t>(remote::QualityTier::Ultra))
+          {
+            mockSettings.enabled_features =
+                remote::kFeatureIbl | remote::kFeatureSsao |
+                remote::kFeatureBloom | remote::kFeatureAgx |
+                remote::kFeatureShadows | remote::kFeatureGi;
+          }
+        }
+        else if (req.op ==
+                 static_cast<uint8_t>(remote::RendererSettingsOp::SetFeatures))
+        {
+          mockSettings.enabled_features =
+              (mockSettings.enabled_features & ~req.feature_mask) |
+              (req.feature_values & req.feature_mask);
+          if (req.has_exposure_ev)
+            mockSettings.exposure_ev = req.exposure_ev;
+          if (req.has_ibl_intensity)
+            mockSettings.ibl_intensity = req.ibl_intensity;
+        }
+        else if (req.op == static_cast<uint8_t>(
+                               remote::RendererSettingsOp::ResetDefaults))
+        {
+          mockSettings = defaultMockSettings;
+        }
+        remote::RendererSettingsReply rep;
+        rep.ok = 1;
+        rep.current = mockSettings;
+        _rep = remote::Encode(rep);
+        return true;
+      }));
+
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
   // Load "remote" engine dynamically via gz::rendering::engine()
@@ -354,7 +418,48 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
   EXPECT_EQ(77u, pcB);
   EXPECT_TRUE(gotLidar);
 
-  // 5. ViewportFrameNotify delivery + safe teardown when scene is destroyed
+  // 5. Runtime RendererSettings RPC (Get, SetTier, SetFeatures, ResetDefaults)
+  remote::RendererSettings curSettings;
+  ASSERT_TRUE(sceneIface->GetRendererSettings(curSettings));
+  EXPECT_EQ("mock-v2-server", curSettings.backend_name);
+  EXPECT_EQ(static_cast<uint8_t>(remote::QualityTier::High),
+            curSettings.quality_tier);
+  EXPECT_NE(0u, curSettings.enabled_features & remote::kFeatureIbl);
+  EXPECT_NE(0u, curSettings.supported_features & remote::kFeatureQualityTiers);
+
+  remote::RendererSettingsRequest setTierReq;
+  setTierReq.op = static_cast<uint8_t>(remote::RendererSettingsOp::SetTier);
+  setTierReq.quality_tier = static_cast<uint8_t>(remote::QualityTier::Ultra);
+  ASSERT_TRUE(sceneIface->SetRendererSettings(setTierReq, curSettings));
+  EXPECT_EQ(static_cast<uint8_t>(remote::QualityTier::Ultra),
+            curSettings.quality_tier);
+  EXPECT_NE(0u, curSettings.enabled_features & remote::kFeatureGi);
+
+  remote::RendererSettingsRequest setFeatReq;
+  setFeatReq.op = static_cast<uint8_t>(remote::RendererSettingsOp::SetFeatures);
+  setFeatReq.feature_mask = remote::kFeatureIbl | remote::kFeatureSsao;
+  setFeatReq.feature_values = remote::kFeatureSsao;  // turn IBL off, keep SSAO
+  setFeatReq.has_exposure_ev = 1;
+  setFeatReq.exposure_ev = 0.5f;
+  setFeatReq.has_ibl_intensity = 1;
+  setFeatReq.ibl_intensity = 1.75f;
+  ASSERT_TRUE(sceneIface->SetRendererSettings(setFeatReq, curSettings));
+  EXPECT_EQ(0u, curSettings.enabled_features & remote::kFeatureIbl);
+  EXPECT_NE(0u, curSettings.enabled_features & remote::kFeatureSsao);
+  EXPECT_FLOAT_EQ(0.5f, curSettings.exposure_ev);
+  EXPECT_FLOAT_EQ(1.75f, curSettings.ibl_intensity);
+
+  remote::RendererSettingsRequest resetReq;
+  resetReq.op =
+      static_cast<uint8_t>(remote::RendererSettingsOp::ResetDefaults);
+  ASSERT_TRUE(sceneIface->SetRendererSettings(resetReq, curSettings));
+  EXPECT_EQ(static_cast<uint8_t>(remote::QualityTier::High),
+            curSettings.quality_tier);
+  EXPECT_NE(0u, curSettings.enabled_features & remote::kFeatureIbl);
+  EXPECT_FLOAT_EQ(0.0f, curSettings.exposure_ev);
+  EXPECT_FLOAT_EQ(1.0f, curSettings.ibl_intensity);
+
+  // 6. ViewportFrameNotify delivery + safe teardown when scene is destroyed
   //    while notifications keep arriving on the engine's Zenoh transport.
   std::atomic<uint64_t> notifiedFrame{0};
   vpIface->SetViewportFrameCallback(

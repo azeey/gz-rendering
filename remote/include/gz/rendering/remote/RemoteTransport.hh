@@ -584,6 +584,19 @@ namespace gz
               Decode(raw.data(), raw.size(), _rep);
         }
 
+        public: bool CallRendererSettings(
+            const std::string &_session,
+            const RendererSettingsRequest &_req,
+            RendererSettingsReply &_rep,
+            uint64_t _timeoutMs = 5000)
+        {
+          std::vector<uint8_t> raw;
+          return this->Query(
+              topics::RendererSettingsQuery(_session), Encode(_req), raw,
+              _timeoutMs) &&
+              Decode(raw.data(), raw.size(), _rep);
+        }
+
         private: void MakeBytes(
             const uint8_t *_data, size_t _len, bool _preferShm,
             z_owned_bytes_t *_out)

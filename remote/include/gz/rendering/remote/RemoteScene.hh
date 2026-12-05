@@ -92,6 +92,11 @@ namespace gz
                   const SensorPtr &_sensor) override;
       public: virtual bool FlushSensorBatch() override;
       public: virtual void FlushSceneDeltas() override;
+      public: virtual bool GetRendererSettings(
+                  remote::RendererSettings &_out) override;
+      public: virtual bool SetRendererSettings(
+                  const remote::RendererSettingsRequest &_req,
+                  remote::RendererSettings &_out) override;
 
       // Internal dirty-tracking & RPC helpers used by Remote* objects
       public: void MarkNodeCreated(uint64_t _nodeId);

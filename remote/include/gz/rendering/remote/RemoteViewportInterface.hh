@@ -30,6 +30,7 @@
 
 #include "gz/rendering/config.hh"
 #include "gz/rendering/RenderTypes.hh"
+#include "gz/rendering/remote/RemoteProtocol.hh"
 #include "gz/rendering/remote/ShmViewportRing.hh"
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -240,6 +241,16 @@ namespace gz
         /// \brief Trigger immediate flush of dirty scene deltas (normally called
         /// by Scene::PreRender()).
         public: virtual void FlushSceneDeltas() = 0;
+
+        /// \brief Query live runtime renderer settings (quality tier, enabled
+        /// and supported feature flags, exposure EV, IBL intensity, backend).
+        public: virtual bool GetRendererSettings(RendererSettings &_out) = 0;
+
+        /// \brief Apply a runtime renderer settings request (Get, SetTier,
+        /// SetFeatures, ResetDefaults) and return effective post-apply settings.
+        public: virtual bool SetRendererSettings(
+                    const RendererSettingsRequest &_req,
+                    RendererSettings &_out) = 0;
       };
 
       using RemoteSceneInterfacePtr = std::shared_ptr<RemoteSceneInterface>;

@@ -706,6 +706,44 @@ std::string RemoteScene::NamespacePrefix() const
 }
 
 //////////////////////////////////////////////////
+bool RemoteScene::GetRendererSettings(remote::RendererSettings &_out)
+{
+  remote::RendererSettingsRequest req;
+  req.op = static_cast<uint8_t>(remote::RendererSettingsOp::Get);
+  return this->SetRendererSettings(req, _out);
+}
+
+//////////////////////////////////////////////////
+bool RemoteScene::SetRendererSettings(
+    const remote::RendererSettingsRequest &_req,
+    remote::RendererSettings &_out)
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  eng->EnsureConnected(500);
+  auto transport = eng->Transport();
+  if (!transport || !transport->IsOpen())
+    return false;
+
+  remote::RendererSettingsReply rep;
+  if (!transport->CallRendererSettings(eng->SessionName(), _req, rep, 5000))
+    return false;
+
+  if (rep.ok || !rep.current.backend_name.empty())
+    _out = std::move(rep.current);
+
+  if (!rep.ok)
+  {
+    if (!rep.error.empty())
+    {
+      gzwarn << "[gz-rendering-remote] RendererSettings rejected: "
+             << rep.error << std::endl;
+    }
+    return false;
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////
 bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
 {
   _outMeta.clear();

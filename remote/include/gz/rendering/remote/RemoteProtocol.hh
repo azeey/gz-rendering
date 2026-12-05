@@ -82,6 +82,10 @@ namespace gz
         {
           return Prefix(_session) + "/rpc/viewport_config";
         }
+        inline std::string RendererSettingsQuery(const std::string &_session)
+        {
+          return Prefix(_session) + "/rpc/renderer_settings";
+        }
 
         // Reliable Pub/Sub (Z_CONGESTION_CONTROL_BLOCK)
         inline std::string SceneDeltaPub(const std::string &_session)
@@ -160,8 +164,40 @@ namespace gz
         SensorBatchResult   = 13,
         ViewportConfig      = 14,
         ViewportConfigReply = 15,
-        ViewportFrameNotify = 16,
-        ClientDisconnect    = 17,
+        ViewportFrameNotify     = 16,
+        ClientDisconnect        = 17,
+        RendererSettingsRequest = 18,
+        RendererSettingsReply   = 19,
+      };
+
+      enum class QualityTier : uint8_t
+      {
+        Low    = 0,
+        Medium = 1,
+        High   = 2,
+        Ultra  = 3,
+      };
+
+      enum RendererFeatureFlags : uint32_t
+      {
+        kFeatureIbl          = 1u << 0,
+        kFeatureSsao         = 1u << 1,
+        kFeatureBloom        = 1u << 2,
+        kFeatureAgx          = 1u << 3,
+        kFeatureShadows      = 1u << 4,
+        kFeatureMsaa         = 1u << 5,
+        kFeatureGi           = 1u << 6,
+        kFeatureExposure     = 1u << 7,
+        kFeatureIblIntensity = 1u << 8,
+        kFeatureQualityTiers = 1u << 9,
+      };
+
+      enum class RendererSettingsOp : uint8_t
+      {
+        Get           = 0,
+        SetTier       = 1,
+        SetFeatures   = 2,
+        ResetDefaults = 3,
       };
 
       enum class ClientRole : uint8_t
@@ -853,6 +889,35 @@ namespace gz
       {
         uint64_t client_id = 0;
         std::string namespace_prefix;
+      };
+
+      struct RendererSettings
+      {
+        uint8_t quality_tier = static_cast<uint8_t>(QualityTier::High);
+        uint32_t enabled_features = 0;
+        uint32_t supported_features = 0;
+        float exposure_ev = 0.0f;
+        float ibl_intensity = 1.0f;
+        std::string backend_name;
+      };
+
+      struct RendererSettingsRequest
+      {
+        uint8_t op = static_cast<uint8_t>(RendererSettingsOp::Get);
+        uint8_t quality_tier = static_cast<uint8_t>(QualityTier::High);
+        uint32_t feature_mask = 0;
+        uint32_t feature_values = 0;
+        uint8_t has_exposure_ev = 0;
+        float exposure_ev = 0.0f;
+        uint8_t has_ibl_intensity = 0;
+        float ibl_intensity = 1.0f;
+      };
+
+      struct RendererSettingsReply
+      {
+        uint8_t ok = 1;
+        std::string error;
+        RendererSettings current;
       };
 
       /// \brief Deterministic 64-bit FNV-1a hash for asset/URI IDs.
@@ -2347,6 +2412,73 @@ namespace gz
           return false;
         }
         return r.ReadU64(_m.client_id) && r.ReadString(_m.namespace_prefix);
+      }
+
+      inline std::vector<uint8_t> Encode(const RendererSettingsRequest &_m)
+      {
+        ByteWriter w;
+        w.BeginMsg(MsgType::RendererSettingsRequest);
+        w.WriteU8(_m.op);
+        w.WriteU8(_m.quality_tier);
+        w.WriteU32(_m.feature_mask);
+        w.WriteU32(_m.feature_values);
+        w.WriteU8(_m.has_exposure_ev);
+        w.WriteF32(_m.exposure_ev);
+        w.WriteU8(_m.has_ibl_intensity);
+        w.WriteF32(_m.ibl_intensity);
+        return w.FinishMsg();
+      }
+
+      inline bool Decode(
+          const uint8_t *_data, size_t _len, RendererSettingsRequest &_m)
+      {
+        ByteReader r(_data, _len);
+        MsgHeader hdr;
+        if (!r.ReadHeader(hdr) ||
+            hdr.msg_type !=
+                static_cast<uint16_t>(MsgType::RendererSettingsRequest))
+        {
+          return false;
+        }
+        return r.ReadU8(_m.op) && r.ReadU8(_m.quality_tier) &&
+               r.ReadU32(_m.feature_mask) && r.ReadU32(_m.feature_values) &&
+               r.ReadU8(_m.has_exposure_ev) && r.ReadF32(_m.exposure_ev) &&
+               r.ReadU8(_m.has_ibl_intensity) && r.ReadF32(_m.ibl_intensity);
+      }
+
+      inline std::vector<uint8_t> Encode(const RendererSettingsReply &_m)
+      {
+        ByteWriter w;
+        w.BeginMsg(MsgType::RendererSettingsReply);
+        w.WriteU8(_m.ok);
+        w.WriteString(_m.error);
+        w.WriteU8(_m.current.quality_tier);
+        w.WriteU32(_m.current.enabled_features);
+        w.WriteU32(_m.current.supported_features);
+        w.WriteF32(_m.current.exposure_ev);
+        w.WriteF32(_m.current.ibl_intensity);
+        w.WriteString(_m.current.backend_name);
+        return w.FinishMsg();
+      }
+
+      inline bool Decode(
+          const uint8_t *_data, size_t _len, RendererSettingsReply &_m)
+      {
+        ByteReader r(_data, _len);
+        MsgHeader hdr;
+        if (!r.ReadHeader(hdr) ||
+            hdr.msg_type !=
+                static_cast<uint16_t>(MsgType::RendererSettingsReply))
+        {
+          return false;
+        }
+        return r.ReadU8(_m.ok) && r.ReadString(_m.error) &&
+               r.ReadU8(_m.current.quality_tier) &&
+               r.ReadU32(_m.current.enabled_features) &&
+               r.ReadU32(_m.current.supported_features) &&
+               r.ReadF32(_m.current.exposure_ev) &&
+               r.ReadF32(_m.current.ibl_intensity) &&
+               r.ReadString(_m.current.backend_name);
       }
     }  // namespace remote
     }
