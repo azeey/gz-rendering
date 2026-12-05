@@ -100,6 +100,12 @@ void RemoteLight::Destroy()
   BaseLight<RemoteNode>::Destroy();
 }
 
+void RemoteLight::SetLightKind(remote::LightKind _kind)
+{
+  this->lightKind = _kind;
+  this->MarkLightDirty();
+}
+
 void RemoteLight::SetExtensionProperty(const remote::PropertyKV &_prop)
 {
   for (auto &kv : this->extProps)

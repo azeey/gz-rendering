@@ -122,6 +122,12 @@ namespace gz
       /// materialx_uri, usd_material_path, etc.).
       public: void SetExtensionProperty(const remote::PropertyKV &_prop);
 
+      /// \brief Inspect attached Material PropertyKV extensions.
+      public: const std::vector<remote::PropertyKV> &ExtensionProperties() const
+      {
+        return this->extProps;
+      }
+
       /// \brief Serialize material into Wire Protocol v2 MaterialUpsert.
       public: remote::MaterialUpsert ToWire() const;
 

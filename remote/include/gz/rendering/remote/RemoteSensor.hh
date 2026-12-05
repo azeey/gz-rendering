@@ -85,6 +85,16 @@ namespace gz
       /// (excluded from automatic sensor-batch fan-out).
       public: virtual bool IsRemoteViewportCamera() const { return false; }
 
+      /// \brief Attach physical-camera / sensor PropertyKV extension (e.g.
+      /// exposure_ev, aperture_fstop, focus_distance, tonemapper).
+      public: void SetExtensionProperty(const remote::PropertyKV &_prop);
+
+      /// \brief Inspect attached Sensor PropertyKV extensions.
+      public: const std::vector<remote::PropertyKV> &ExtensionProperties() const
+      {
+        return this->extProps;
+      }
+
       /// \brief Mark this sensor dirty so RemoteScene emits SensorUpsert.
       public: void MarkSensorDirty();
 
@@ -264,8 +274,36 @@ namespace gz
       public: virtual void SetNearClipPlane(const double _near) override;
       public: virtual void SetFarClipPlane(const double _far) override;
 
-      /// \brief Attach explicit hardware-RT RayTable spec.
+      /// \brief Attach explicit hardware-RT RayTable spec (rolling-shutter /
+      /// non-uniform beam pattern).
       public: void SetRayTable(const remote::RayTableSpec &_rayTable);
+
+      /// \brief Clear explicit RayTable and revert to uniform spherical scan.
+      public: void ClearRayTable();
+
+      /// \brief True if an explicit RayTableSpec is attached.
+      public: bool HasRayTable() const { return this->hasRayTable; }
+
+      /// \brief Inspect attached RayTableSpec.
+      public: const remote::RayTableSpec &RayTable() const
+      {
+        return this->rayTable;
+      }
+
+      /// \brief Request per-ray semantic IDs in SensorBatchResult.
+      public: void SetRequestSemanticIds(bool _enable);
+
+      /// \brief Latest per-ray semantic IDs returned by the remote renderer.
+      public: const std::vector<uint32_t> &SemanticIds() const
+      {
+        return this->lastSemanticIds;
+      }
+
+      /// \brief Latest per-ray return indices returned by the remote renderer.
+      public: const std::vector<uint8_t> &ReturnIndices() const
+      {
+        return this->lastReturnIndices;
+      }
 
       public: virtual remote::SensorUpsert ToSensorUpsert() const override;
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
@@ -274,7 +312,10 @@ namespace gz
 
       private: RemoteRenderTexturePtr renderTexture;
       private: std::vector<float> scanBuffer;  // 3 floats/ray: [range, intensity, 0]
+      private: std::vector<uint32_t> lastSemanticIds;
+      private: std::vector<uint8_t> lastReturnIndices;
       private: bool hasRayTable = false;
+      private: bool requestSemanticIds = false;
       private: remote::RayTableSpec rayTable;
       private: common::EventT<void(const float *, unsigned int, unsigned int,
                    unsigned int, const std::string &)> newGpuRaysFrame;

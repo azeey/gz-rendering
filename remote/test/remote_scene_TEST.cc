@@ -24,8 +24,11 @@
 #include "gz/rendering/GizmoVisual.hh"
 #include "gz/rendering/Material.hh"
 #include "gz/rendering/WireBox.hh"
+#include "gz/rendering/remote/RemoteLight.hh"
+#include "gz/rendering/remote/RemoteMaterial.hh"
 #include "gz/rendering/remote/RemoteRenderEngine.hh"
 #include "gz/rendering/remote/RemoteScene.hh"
+#include "gz/rendering/remote/RemoteSensor.hh"
 #include "gz/rendering/remote/RemoteViewportInterface.hh"
 
 using namespace gz;
@@ -136,6 +139,110 @@ TEST(RemoteSceneTest, ShadowGraphReadsAndDirtyBatching)
   EXPECT_EQ(1u, batch2.transforms.size());
   EXPECT_DOUBLE_EQ(4.0, batch2.transforms[0].local_pose.px);
   EXPECT_GE(batch2.visual_flags.size(), 2u);
+
+  // Phase 3 photorealism PropertyKV + area light + RayTable hook checks
+  scene->SetSceneExtensionProperty(
+      remote::PropertyKV::String(remote::props::kHdriUri, "file:///studio.hdr"));
+  scene->SetSceneExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kHdriIntensity, 1.5f));
+
+  auto rmat = std::dynamic_pointer_cast<RemoteMaterial>(mat);
+  ASSERT_NE(nullptr, rmat);
+  rmat->SetExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kClearcoat, 0.8f));
+  rmat->SetExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kTransmission, 0.6f));
+  rmat->SetExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kIor, 1.52f));
+  rmat->SetExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kSheen, 0.25f));
+
+  auto areaLight = std::dynamic_pointer_cast<RemotePointLight>(
+      scene->CreatePointLight("studio_rect_light"));
+  ASSERT_NE(nullptr, areaLight);
+  areaLight->SetLightKind(remote::LightKind::RectArea);
+  areaLight->SetExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kAreaWidth, 2.0f));
+  areaLight->SetExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kAreaHeight, 1.0f));
+  scene->RootVisual()->AddChild(areaLight);
+
+  auto physCam = std::dynamic_pointer_cast<RemoteCamera>(
+      scene->CreateCamera("phys_cam"));
+  ASSERT_NE(nullptr, physCam);
+  physCam->SetExtensionProperty(
+      remote::PropertyKV::Float(remote::props::kExposureEv, -0.5f));
+  physCam->SetExtensionProperty(
+      remote::PropertyKV::String(remote::props::kTonemapper, "agx"));
+  scene->RootVisual()->AddChild(physCam);
+
+  auto rtLidar = std::dynamic_pointer_cast<RemoteGpuRays>(
+      scene->CreateGpuRays("rt_lidar"));
+  ASSERT_NE(nullptr, rtLidar);
+  remote::RayTableSpec rtSpec;
+  rtSpec.ray_count = 3;
+  rtSpec.max_returns = 2;
+  rtSpec.ray_dirs = {1.0f, 0.0f, 0.0f, 0.9f, 0.1f, 0.0f, 0.9f, -0.1f, 0.0f};
+  rtSpec.ray_origins = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  rtSpec.ray_time_offsets_ns = {0, 50000, 100000};
+  rtLidar->SetRayTable(rtSpec);
+  rtLidar->SetRequestSemanticIds(true);
+  scene->RootVisual()->AddChild(rtLidar);
+
+  scene->PreRender();
+  EXPECT_EQ(3u, scene->FlushCount());
+  const auto batch3 = scene->LastFlushedBatch();
+  ASSERT_TRUE(batch3.has_scene_config);
+  EXPECT_EQ(2u, batch3.scene_config.properties.size());
+  ASSERT_EQ(1u, batch3.materials.size());
+  EXPECT_EQ(4u, batch3.materials[0].properties.size());
+  ASSERT_EQ(1u, batch3.lights.size());
+  EXPECT_EQ(remote::LightKind::RectArea, batch3.lights[0].kind);
+  EXPECT_EQ(2u, batch3.lights[0].properties.size());
+  ASSERT_EQ(2u, batch3.sensors.size());
+
+  bool checkedPhysCam = false;
+  bool checkedRtLidar = false;
+  for (const auto &su : batch3.sensors)
+  {
+    if (su.name == "phys_cam")
+    {
+      checkedPhysCam = true;
+      EXPECT_EQ(2u, su.properties.size());
+    }
+    else if (su.name == "rt_lidar")
+    {
+      checkedRtLidar = true;
+      EXPECT_TRUE(su.has_ray_table);
+      EXPECT_EQ(3u, su.width);
+      EXPECT_EQ(1u, su.height);
+      EXPECT_EQ(3u, su.ray_table.ray_count);
+      EXPECT_EQ(2u, su.ray_table.max_returns);
+      EXPECT_NE(0u, su.output_mask & remote::kSensorOutSemanticId);
+      EXPECT_NE(0u, su.output_mask & remote::kSensorOutReturnIndex);
+    }
+  }
+  EXPECT_TRUE(checkedPhysCam);
+  EXPECT_TRUE(checkedRtLidar);
+
+  const auto trigItem = rtLidar->ToTriggerItem();
+  EXPECT_EQ(3u, trigItem.width);
+  EXPECT_EQ(1u, trigItem.height);
+  EXPECT_NE(0u, trigItem.output_mask & remote::kSensorOutSemanticId);
+  EXPECT_NE(0u, trigItem.output_mask & remote::kSensorOutReturnIndex);
+
+  remote::SensorResultItem rtRes;
+  rtRes.width = 3;
+  rtRes.height = 1;
+  rtRes.depth_data = {1.5f, 2.5f, 3.5f};
+  rtRes.intensity_data = {0.4f, 0.5f, 0.6f};
+  rtRes.semantic_id_data = {10u, 20u, 30u};
+  rtRes.return_index_data = {0u, 1u, 0u};
+  rtLidar->ApplyBatchResult(rtRes);
+  ASSERT_EQ(3u, rtLidar->SemanticIds().size());
+  EXPECT_EQ(20u, rtLidar->SemanticIds()[1]);
+  ASSERT_EQ(3u, rtLidar->ReturnIndices().size());
+  EXPECT_EQ(1u, rtLidar->ReturnIndices()[1]);
 
   eng->Destroy();
 }

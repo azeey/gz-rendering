@@ -67,8 +67,21 @@ namespace gz
 
       public: virtual void Destroy() override;
 
+      /// \brief Override wire light kind (e.g. RectArea, DiskArea, SphereArea)
+      /// for photorealistic backends supporting area lights.
+      public: void SetLightKind(remote::LightKind _kind);
+
+      /// \brief Get current wire light kind.
+      public: remote::LightKind LightKind() const { return this->lightKind; }
+
       /// \brief Attach area-light / IES PropertyKV extension.
       public: void SetExtensionProperty(const remote::PropertyKV &_prop);
+
+      /// \brief Inspect attached Light PropertyKV extensions.
+      public: const std::vector<remote::PropertyKV> &ExtensionProperties() const
+      {
+        return this->extProps;
+      }
 
       /// \brief Serialize into Wire Protocol v2 LightUpsert.
       public: virtual remote::LightUpsert ToWire() const;

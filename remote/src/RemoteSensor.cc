@@ -73,6 +73,21 @@ void RemoteSensor::Destroy()
   BaseSensor<RemoteNode>::Destroy();
 }
 
+void RemoteSensor::SetExtensionProperty(const remote::PropertyKV &_prop)
+{
+  for (auto &kv : this->extProps)
+  {
+    if (kv.key == _prop.key)
+    {
+      kv = _prop;
+      this->MarkSensorDirty();
+      return;
+    }
+  }
+  this->extProps.push_back(_prop);
+  this->MarkSensorDirty();
+}
+
 void RemoteSensor::MarkSensorDirty()
 {
   if (this->scene && !this->mirrored)
@@ -454,6 +469,7 @@ bool RemoteCamera::RequestResize(uint32_t _width, uint32_t _height)
   cfg.is_orthographic =
       (this->ProjectionType() == CameraProjectionType::CPT_ORTHOGRAPHIC);
   cfg.active = true;
+  cfg.properties = this->extProps;
 
   remote::ViewportConfigReply rep;
   if (!this->scene->ConfigureRemoteViewport(cfg, rep) || !rep.ok)
@@ -938,6 +954,19 @@ void RemoteGpuRays::SetRayTable(const remote::RayTableSpec &_rayTable)
   this->MarkSensorDirty();
 }
 
+void RemoteGpuRays::ClearRayTable()
+{
+  this->rayTable = remote::RayTableSpec{};
+  this->hasRayTable = false;
+  this->MarkSensorDirty();
+}
+
+void RemoteGpuRays::SetRequestSemanticIds(bool _enable)
+{
+  this->requestSemanticIds = _enable;
+  this->MarkSensorDirty();
+}
+
 void RemoteGpuRays::PreRender()
 {
   BaseGpuRays<RemoteSensor>::PreRender();
@@ -1016,9 +1045,22 @@ remote::SensorUpsert RemoteGpuRays::ToSensorUpsert() const
   out.near_clip = this->NearClipPlane();
   out.far_clip = this->FarClipPlane();
   out.output_mask = remote::kSensorOutDepth | remote::kSensorOutIntensity;
+  if (this->requestSemanticIds)
+    out.output_mask |= remote::kSensorOutSemanticId;
   out.has_ray_table = this->hasRayTable;
   if (this->hasRayTable)
+  {
     out.ray_table = this->rayTable;
+    if (this->rayTable.ray_count > 0u &&
+        static_cast<uint64_t>(out.h_count) * out.v_count !=
+            this->rayTable.ray_count)
+    {
+      out.width = this->rayTable.ray_count;
+      out.height = 1u;
+    }
+    if (this->rayTable.max_returns > 1u)
+      out.output_mask |= remote::kSensorOutReturnIndex;
+  }
   return out;
 }
 
@@ -1028,6 +1070,20 @@ remote::SensorTriggerItem RemoteGpuRays::ToTriggerItem() const
   item.width = static_cast<uint32_t>(std::max(1, this->RangeCount()));
   item.height = static_cast<uint32_t>(std::max(1, this->VerticalRangeCount()));
   item.output_mask = remote::kSensorOutDepth | remote::kSensorOutIntensity;
+  if (this->requestSemanticIds)
+    item.output_mask |= remote::kSensorOutSemanticId;
+  if (this->hasRayTable)
+  {
+    if (this->rayTable.ray_count > 0u &&
+        static_cast<uint64_t>(item.width) * item.height !=
+            this->rayTable.ray_count)
+    {
+      item.width = this->rayTable.ray_count;
+      item.height = 1u;
+    }
+    if (this->rayTable.max_returns > 1u)
+      item.output_mask |= remote::kSensorOutReturnIndex;
+  }
   return item;
 }
 
@@ -1055,6 +1111,8 @@ void RemoteGpuRays::ApplyBatchResult(const remote::SensorResultItem &_result)
     this->scanBuffer[i * 3 + 1] = intensity;
     this->scanBuffer[i * 3 + 2] = 0.0f;
   }
+  this->lastSemanticIds = _result.semantic_id_data;
+  this->lastReturnIndices = _result.return_index_data;
   this->hasPendingBatchResult = true;
 }
 
