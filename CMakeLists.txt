@@ -42,8 +42,14 @@ gz_find_package(gz-math REQUIRED COMPONENTS eigen3)
 
 #--------------------------------------
 # Find gz-common
-gz_find_package(gz-common REQUIRED
-  COMPONENTS graphics events profiler geospatial)
+if (EMSCRIPTEN)
+  gz_find_package(gz-common REQUIRED
+    COMPONENTS graphics events
+    OPTIONAL_COMPONENTS profiler geospatial)
+else()
+  gz_find_package(gz-common REQUIRED
+    COMPONENTS graphics events profiler geospatial)
+endif()
 
 #--------------------------------------
 # Find gz-plugin
@@ -53,138 +59,147 @@ gz_find_package(gz-plugin REQUIRED COMPONENTS all)
 # Find gz-utils
 gz_find_package(gz-utils REQUIRED)
 
-#--------------------------------------
-# Find OpenGL
-if (APPLE)
-  gz_find_package(OpenGL
-    REQUIRED_BY ogre ogre2
-    PKGCONFIG gl)
-else()
-  gz_find_package(OpenGL REQUIRED
-    COMPONENTS OpenGL
-    OPTIONAL_COMPONENTS EGL
-    REQUIRED_BY ogre ogre2
-    PKGCONFIG gl)
-endif()
-
-if (OpenGL_FOUND)
-  set(HAVE_OPENGL TRUE)
-endif()
-
-#--------------------------------------
-# Find OGRE
-list(APPEND gz_ogre_components "RTShaderSystem" "Terrain" "Overlay" "Paging")
-
-gz_find_package(GzOGRE VERSION 1.9.0
-  COMPONENTS ${gz_ogre_components}
-  REQUIRED_BY ogre
-  PRIVATE_FOR ogre)
-
-# Ogre versions greater than 1.9.x are not officially supported.
-# Display a warning for the users on this setup unless they provide
-# USE_UNOFFICIAL_OGRE_VERSIONS flag
-if (NOT USE_UNOFFICIAL_OGRE_VERSIONS)
-  if (OGRE_VERSION VERSION_GREATER_EQUAL 1.10.0)
-    GZ_BUILD_WARNING("Ogre 1.x versions greater than 1.9 are not officially supported."
-                     "The software might compile and even work but support from upstream"
-                     "could be reduced to accepting patches for newer versions")
-  endif()
-endif()
-
-if (OGRE_FOUND)
-  # find boost - mainly needed on macOS and also by the terrain component
-  if(POLICY CMP0167)
-    # Prefer boost config supplied by package over find module
-    cmake_policy(SET CMP0167 NEW)
-  endif()
-  find_package(Boost)
-  if (Boost_FOUND)
-    include_directories(${Boost_INCLUDE_DIRS})
-  endif()
-
-  set(GZ_RENDERING_HAVE_OGRE TRUE)
-endif()
-
-#--------------------------------------
-# Find OGRE2: first try to find OGRE2 built with PlanarReflections support and
-# fallback to look for OGRE2 without it. Both seems to works for gz-rendering.
-# See https://github.com/gazebosim/gz-rendering/issues/597
-gz_find_package(GzOGRE2 VERSION 2.3.1
-    COMPONENTS HlmsPbs HlmsUnlit PlanarReflections
-    PRIVATE_FOR ogre2
-    QUIET)
-
-if ("${OGRE2-PlanarReflections}" STREQUAL "OGRE2-PlanarReflections-NOTFOUND")
-  message(STATUS "PlanarReflections component was not found. Try looking without it:")
-  list(REMOVE_ITEM OGRE2_COMPONENTS PlanarReflections)
-  gz_find_package(GzOGRE2 VERSION 2.3.1
-    COMPONENTS HlmsPbs HlmsUnlit
-    REQUIRED_BY ogre2
-    PRIVATE_FOR ogre2)
-endif()
-
-if (OGRE2_FOUND)
-  set(GZ_RENDERING_HAVE_OGRE2 TRUE)
-endif()
-
-#--------------------------------------
-# Find Vulkan
-# ogre-next 2.3 is built with vulkan support on Jammy
-# Make sure we have vulkan headers, e.g. vulkan/vulkan_core.h
-if (UNIX AND NOT APPLE)
-  # check if ogre-next vulkan headers are installed
-  find_path(ogre_vulkan_INCLUDE "RenderSystems/Vulkan/OgreVulkanDevice.h"
-    HINTS ${OGRE2_INCLUDE_DIRS})
-
-  # if not installed, ogre-next is likely built on platform without vulkan
-  # support, e.g. Focal
-  if (NOT ogre_vulkan_INCLUDE)
-    message(STATUS "Skipping vulkan support for component [ogre2]")
+if (NOT EMSCRIPTEN)
+  #--------------------------------------
+  # Find OpenGL
+  if (APPLE)
+    gz_find_package(OpenGL
+      REQUIRED_BY ogre ogre2
+      PKGCONFIG gl)
   else()
-    find_path(vulkan_INCLUDE vulkan/vulkan_core.h)
-    if(NOT vulkan_INCLUDE)
-      message(STATUS "Looking for vulkan header (vulkan/vulkan_core.h) - not found")
-      gz_build_warning("Skipping component [ogre2]: Missing vulkan headers.\n")
-      # Create a variable to indicate that we need to skip the component
-      set(INTERNAL_SKIP_ogre2 true)
-      set(GZ_RENDERING_HAVE_OGRE2 FALSE)
+    gz_find_package(OpenGL REQUIRED
+      COMPONENTS OpenGL
+      OPTIONAL_COMPONENTS EGL
+      REQUIRED_BY ogre ogre2
+      PKGCONFIG gl)
+  endif()
+
+  if (OpenGL_FOUND)
+    set(HAVE_OPENGL TRUE)
+  endif()
+
+  #--------------------------------------
+  # Find OGRE
+  list(APPEND gz_ogre_components "RTShaderSystem" "Terrain" "Overlay" "Paging")
+
+  gz_find_package(GzOGRE VERSION 1.9.0
+    COMPONENTS ${gz_ogre_components}
+    REQUIRED_BY ogre
+    PRIVATE_FOR ogre)
+
+  # Ogre versions greater than 1.9.x are not officially supported.
+  # Display a warning for the users on this setup unless they provide
+  # USE_UNOFFICIAL_OGRE_VERSIONS flag
+  if (NOT USE_UNOFFICIAL_OGRE_VERSIONS)
+    if (OGRE_VERSION VERSION_GREATER_EQUAL 1.10.0)
+      GZ_BUILD_WARNING("Ogre 1.x versions greater than 1.9 are not officially supported."
+                       "The software might compile and even work but support from upstream"
+                       "could be reduced to accepting patches for newer versions")
+    endif()
+  endif()
+
+  if (OGRE_FOUND)
+    # find boost - mainly needed on macOS and also by the terrain component
+    if(POLICY CMP0167)
+      # Prefer boost config supplied by package over find module
+      cmake_policy(SET CMP0167 NEW)
+    endif()
+    find_package(Boost)
+    if (Boost_FOUND)
+      include_directories(${Boost_INCLUDE_DIRS})
+    endif()
+
+    set(GZ_RENDERING_HAVE_OGRE TRUE)
+  endif()
+
+  #--------------------------------------
+  # Find OGRE2: first try to find OGRE2 built with PlanarReflections support and
+  # fallback to look for OGRE2 without it. Both seems to works for gz-rendering.
+  # See https://github.com/gazebosim/gz-rendering/issues/597
+  gz_find_package(GzOGRE2 VERSION 2.3.1
+      COMPONENTS HlmsPbs HlmsUnlit PlanarReflections
+      PRIVATE_FOR ogre2
+      QUIET)
+
+  if ("${OGRE2-PlanarReflections}" STREQUAL "OGRE2-PlanarReflections-NOTFOUND")
+    message(STATUS "PlanarReflections component was not found. Try looking without it:")
+    list(REMOVE_ITEM OGRE2_COMPONENTS PlanarReflections)
+    gz_find_package(GzOGRE2 VERSION 2.3.1
+      COMPONENTS HlmsPbs HlmsUnlit
+      REQUIRED_BY ogre2
+      PRIVATE_FOR ogre2)
+  endif()
+
+  if (OGRE2_FOUND)
+    set(GZ_RENDERING_HAVE_OGRE2 TRUE)
+  endif()
+
+  #--------------------------------------
+  # Find Vulkan
+  # ogre-next 2.3 is built with vulkan support on Jammy
+  # Make sure we have vulkan headers, e.g. vulkan/vulkan_core.h
+  if (UNIX AND NOT APPLE)
+    # check if ogre-next vulkan headers are installed
+    find_path(ogre_vulkan_INCLUDE "RenderSystems/Vulkan/OgreVulkanDevice.h"
+      HINTS ${OGRE2_INCLUDE_DIRS})
+
+    # if not installed, ogre-next is likely built on platform without vulkan
+    # support, e.g. Focal
+    if (NOT ogre_vulkan_INCLUDE)
+      message(STATUS "Skipping vulkan support for component [ogre2]")
     else()
-      message(STATUS "Looking for vulkan header (vulkan/vulkan_core.h) - found")
-      set(GZ_RENDERING_HAVE_VULKAN TRUE)
+      find_path(vulkan_INCLUDE vulkan/vulkan_core.h)
+      if(NOT vulkan_INCLUDE)
+        message(STATUS "Looking for vulkan header (vulkan/vulkan_core.h) - not found")
+        gz_build_warning("Skipping component [ogre2]: Missing vulkan headers.\n")
+        # Create a variable to indicate that we need to skip the component
+        set(INTERNAL_SKIP_ogre2 true)
+        set(GZ_RENDERING_HAVE_OGRE2 FALSE)
+      else()
+        message(STATUS "Looking for vulkan header (vulkan/vulkan_core.h) - found")
+        set(GZ_RENDERING_HAVE_VULKAN TRUE)
+      endif()
     endif()
   endif()
 endif()
 
 #--------------------------------------
-# Find zenohc for the remote proxy render engine
-set(_gz_remote_pixi_hint "${CMAKE_CURRENT_SOURCE_DIR}/../../.pixi/envs/default")
-find_package(zenohc QUIET
-  HINTS
-    ${CMAKE_PREFIX_PATH}
-    "${_gz_remote_pixi_hint}"
-    "$ENV{CONDA_PREFIX}"
-)
-if (NOT zenohc_FOUND)
-  find_path(ZENOHC_INCLUDE_DIR zenoh.h
-    HINTS ${CMAKE_PREFIX_PATH} "${_gz_remote_pixi_hint}" "$ENV{CONDA_PREFIX}"
-    PATH_SUFFIXES include)
-  find_library(ZENOHC_LIBRARY NAMES zenohc
-    HINTS ${CMAKE_PREFIX_PATH} "${_gz_remote_pixi_hint}" "$ENV{CONDA_PREFIX}"
-    PATH_SUFFIXES lib lib64)
-  if (ZENOHC_INCLUDE_DIR AND ZENOHC_LIBRARY)
-    add_library(zenohc::lib UNKNOWN IMPORTED GLOBAL)
-    set_target_properties(zenohc::lib PROPERTIES
-      IMPORTED_LOCATION "${ZENOHC_LIBRARY}"
-      INTERFACE_INCLUDE_DIRECTORIES "${ZENOHC_INCLUDE_DIR}")
-    set(zenohc_FOUND TRUE)
-  endif()
-endif()
-
-if (zenohc_FOUND)
+# Enable the remote proxy render engine:
+# - Under Emscripten: uses SharedArrayBuffer transport (no zenohc required).
+# - On native builds: finds zenohc.
+if (EMSCRIPTEN)
   set(GZ_RENDERING_HAVE_REMOTE TRUE)
-  message(STATUS "Found zenohc - enabling gz-rendering [remote] component")
+  message(STATUS "Emscripten build - enabling gz-rendering [remote] component with SharedArrayBuffer transport")
 else()
-  message(STATUS "zenohc not found - skipping gz-rendering [remote] component")
+  set(_gz_remote_pixi_hint "${CMAKE_CURRENT_SOURCE_DIR}/../../.pixi/envs/default")
+  find_package(zenohc QUIET
+    HINTS
+      ${CMAKE_PREFIX_PATH}
+      "${_gz_remote_pixi_hint}"
+      "$ENV{CONDA_PREFIX}"
+  )
+  if (NOT zenohc_FOUND)
+    find_path(ZENOHC_INCLUDE_DIR zenoh.h
+      HINTS ${CMAKE_PREFIX_PATH} "${_gz_remote_pixi_hint}" "$ENV{CONDA_PREFIX}"
+      PATH_SUFFIXES include)
+    find_library(ZENOHC_LIBRARY NAMES zenohc
+      HINTS ${CMAKE_PREFIX_PATH} "${_gz_remote_pixi_hint}" "$ENV{CONDA_PREFIX}"
+      PATH_SUFFIXES lib lib64)
+    if (ZENOHC_INCLUDE_DIR AND ZENOHC_LIBRARY)
+      add_library(zenohc::lib UNKNOWN IMPORTED GLOBAL)
+      set_target_properties(zenohc::lib PROPERTIES
+        IMPORTED_LOCATION "${ZENOHC_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${ZENOHC_INCLUDE_DIR}")
+      set(zenohc_FOUND TRUE)
+    endif()
+  endif()
+
+  if (zenohc_FOUND)
+    set(GZ_RENDERING_HAVE_REMOTE TRUE)
+    message(STATUS "Found zenohc - enabling gz-rendering [remote] component")
+  else()
+    message(STATUS "zenohc not found - skipping gz-rendering [remote] component")
+  endif()
 endif()
 
 # Plugin install dirs
@@ -196,8 +211,8 @@ set(GZ_RENDERING_ENGINE_INSTALL_DIR
   ${CMAKE_INSTALL_PREFIX}/${GZ_RENDERING_ENGINE_RELATIVE_INSTALL_DIR})
 
 #--------------------------------------
-# Find DL if doing relocatable installation
-if (GZ_ENABLE_RELOCATABLE_INSTALL)
+# Find DL if doing relocatable installation (not needed on Emscripten)
+if (GZ_ENABLE_RELOCATABLE_INSTALL AND NOT EMSCRIPTEN)
   gz_find_package(DL REQUIRED)
 endif()
 

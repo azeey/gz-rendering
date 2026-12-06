@@ -17,28 +17,33 @@
 #ifndef GZ_RENDERING_REMOTE_REMOTETRANSPORT_HH_
 #define GZ_RENDERING_REMOTE_REMOTETRANSPORT_HH_
 
-#ifndef Z_FEATURE_SHARED_MEMORY
-#define Z_FEATURE_SHARED_MEMORY
+#ifndef __EMSCRIPTEN__
+  #ifndef Z_FEATURE_SHARED_MEMORY
+    #define Z_FEATURE_SHARED_MEMORY
+  #endif
+  #ifndef Z_FEATURE_UNSTABLE_API
+    #define Z_FEATURE_UNSTABLE_API
+  #endif
+  #include <zenoh.h>
 #endif
-#ifndef Z_FEATURE_UNSTABLE_API
-#define Z_FEATURE_UNSTABLE_API
-#endif
-
-#include <zenoh.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gz/rendering/config.hh"
 #include "gz/rendering/remote/RemoteProtocol.hh"
+#include "gz/rendering/remote/SabControlRing.hh"
 
 namespace gz
 {
@@ -74,11 +79,17 @@ namespace gz
           if (env[0] != '\0')
             return std::string(env);
         }
+#ifdef __EMSCRIPTEN__
+        return "sab://control";
+#else
         return "tcp/127.0.0.1:17447";
+#endif
       }
 
-      /// \brief Zenoh-C 1.x RAII transport supporting blocking pub/sub,
-      /// POSIX SHM zero-copy payloads, and Queryable request-reply RPCs.
+      /// \brief RAII transport for Wire Protocol v2.
+      /// Uses Zenoh-C 1.x (pub/sub, POSIX SHM, Queryable RPCs) on native builds
+      /// and standalone JS SharedArrayBuffer `sab_control` dual SPSC rings
+      /// (`globalThis.__gzSabControl`) with Atomics.wait/notify under Emscripten.
       class RemoteTransport
       {
         public: using SampleCallback =
@@ -101,6 +112,309 @@ namespace gz
             std::function<void(const uint8_t *_reqData, size_t _reqLen,
                                const ReplySender &_sendReply)>;
 
+#ifdef __EMSCRIPTEN__
+        public: class DirectReplySink
+        {
+          public: bool Send(const uint8_t *, size_t) const { return false; }
+          public: bool Send(const std::vector<uint8_t> &) const { return false; }
+          public: bool SendDirect(size_t, const FillBufferFn &) const
+          {
+            return false;
+          }
+          public: bool SendSensorBatchResult(const SensorBatchResult &) const
+          {
+            return false;
+          }
+        };
+
+        public: using DirectQueryCallback =
+            std::function<void(const uint8_t *_reqData, size_t _reqLen,
+                               const DirectReplySink &_reply)>;
+
+        public: RemoteTransport() = default;
+        public: ~RemoteTransport() { this->Close(); }
+
+        public: RemoteTransport(const RemoteTransport &) = delete;
+        public: RemoteTransport &operator=(const RemoteTransport &) = delete;
+
+        /// \brief Attach to `globalThis.__gzSabControl` (with
+        /// `Module.__gzSabControl` fallback) for serverless Worker <-> Bevy
+        /// WebGPU communication over SharedArrayBuffer.
+        public: bool Open(
+            const std::string &_endpoint,
+            bool /*_listenMode*/,
+            size_t /*_shmPoolBytes*/ = 64u * 1024u * 1024u)
+        {
+          this->Close();
+          if (!sab::EmSabControlInit())
+          {
+            std::cerr << "[gz-rendering-remote] SharedArrayBuffer sab_control "
+                      << "not attached on globalThis.__gzSabControl."
+                      << std::endl;
+            return false;
+          }
+          this->endpoint_ = _endpoint.empty() ? "sab://control" : _endpoint;
+          this->hasShm_ = true;
+          this->open_.store(true, std::memory_order_release);
+          return true;
+        }
+
+        public: void Close()
+        {
+          if (!this->open_.exchange(false, std::memory_order_acq_rel))
+            return;
+          {
+            std::lock_guard<std::mutex> lk(this->pubMtx_);
+            for (auto &pub : this->pubs_)
+            {
+              std::lock_guard<std::mutex> plk(pub->mtx_);
+              pub->closed_ = true;
+              pub->owner_ = nullptr;
+            }
+            this->pubs_.clear();
+          }
+          {
+            std::lock_guard<std::mutex> lk(this->subMtx_);
+            this->subs_.clear();
+          }
+          {
+            std::lock_guard<std::mutex> lk(this->rpcMtx_);
+            this->pendingReplies_.clear();
+          }
+          this->hasShm_ = false;
+        }
+
+        public: bool IsOpen() const
+        {
+          return this->open_.load(std::memory_order_acquire);
+        }
+        public: bool HasShm() const { return this->hasShm_; }
+        public: const std::string &Endpoint() const { return this->endpoint_; }
+
+        public: class Publisher
+        {
+          public: bool Publish(
+              const uint8_t *_data, size_t _len, bool /*_preferShm*/ = true)
+          {
+            std::lock_guard<std::mutex> lk(this->mtx_);
+            if (this->closed_ || !this->owner_ ||
+                !this->owner_->open_.load(std::memory_order_acquire))
+            {
+              return false;
+            }
+            const int32_t timeoutMs = this->blockOnCongestion_ ? 5000 : 0;
+            return sab::EmSabPushSimToRen(
+                this->msgType_, sab::WsRpcKind::None, 0u,
+                _data, static_cast<uint32_t>(_len), timeoutMs);
+          }
+
+          public: bool Publish(
+              const std::vector<uint8_t> &_buf, bool _preferShm = true)
+          {
+            return this->Publish(_buf.data(), _buf.size(), _preferShm);
+          }
+
+          private: friend class RemoteTransport;
+          private: std::mutex mtx_;
+          private: bool closed_ = false;
+          private: bool blockOnCongestion_ = true;
+          private: sab::WsMsgType msgType_ = sab::WsMsgType::SceneDelta;
+          private: RemoteTransport *owner_ = nullptr;
+        };
+
+        public: std::shared_ptr<Publisher> DeclarePublisher(
+            const std::string &_keyExpr,
+            bool _blockOnCongestion = true)
+        {
+          if (!this->IsOpen())
+            return nullptr;
+          auto pub = std::make_shared<Publisher>();
+          pub->owner_ = this;
+          pub->blockOnCongestion_ = _blockOnCongestion;
+          pub->msgType_ = sab::KeyExprToWsMsgType(_keyExpr);
+          std::lock_guard<std::mutex> lk(this->pubMtx_);
+          this->pubs_.push_back(pub);
+          return pub;
+        }
+
+        public: bool DeclareSubscriber(
+            const std::string &_keyExpr, SampleCallback _cb)
+        {
+          return this->DeclareSubscriberWithId(_keyExpr, std::move(_cb)) != 0u;
+        }
+
+        public: uint64_t DeclareSubscriberWithId(
+            const std::string &_keyExpr, SampleCallback _cb)
+        {
+          if (!this->IsOpen())
+            return 0u;
+          const uint64_t id =
+              this->nextSubId_.fetch_add(1u, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lk(this->subMtx_);
+          this->subs_[id] = {_keyExpr, std::move(_cb)};
+          return id;
+        }
+
+        public: void UndeclareSubscriber(uint64_t _id)
+        {
+          if (_id == 0u)
+            return;
+          std::lock_guard<std::mutex> lk(this->subMtx_);
+          this->subs_.erase(_id);
+        }
+
+        public: bool DeclareQueryable(const std::string &, QueryCallback)
+        {
+          return false;
+        }
+
+        public: bool DeclareMultiReplyQueryable(
+            const std::string &, MultiReplyQueryCallback)
+        {
+          return false;
+        }
+
+        public: bool DeclareDirectQueryable(
+            const std::string &, DirectQueryCallback)
+        {
+          return false;
+        }
+
+        /// \brief Synchronous SAB RPC request/reply via `sab_control`
+        /// sim_to_ren -> Atomics.wait on ren_to_sim.notify_seq.
+        public: bool QueryDirect(
+            const std::string &_keyExpr,
+            const uint8_t *_reqData,
+            size_t _reqLen,
+            const ReplyViewCallback &_onReply,
+            uint64_t _timeoutMs = 10000)
+        {
+          if (!this->IsOpen() || !_onReply)
+            return false;
+
+          const sab::WsRpcKind rpcKind = sab::KeyExprToWsRpcKind(_keyExpr);
+          if (rpcKind == sab::WsRpcKind::None)
+            return false;
+
+          uint32_t reqId =
+              this->nextReqId_.fetch_add(1u, std::memory_order_relaxed);
+          if (reqId == 0u)
+            reqId = this->nextReqId_.fetch_add(1u, std::memory_order_relaxed);
+
+          const int32_t clampedTimeout = (_timeoutMs > 0x7FFFFFFFull)
+              ? 0x7FFFFFFF
+              : static_cast<int32_t>(_timeoutMs);
+
+          const auto deadline = std::chrono::steady_clock::now() +
+              std::chrono::milliseconds(_timeoutMs);
+
+          if (!sab::EmSabPushSimToRen(
+                  sab::WsMsgType::RpcRequest, rpcKind, reqId,
+                  _reqData, static_cast<uint32_t>(_reqLen), clampedTimeout))
+          {
+            return false;
+          }
+
+          std::lock_guard<std::mutex> lk(this->rpcMtx_);
+          bool anyOk = false;
+          bool done = false;
+
+          auto handleReplyPayload = [&](const uint8_t *_data, size_t _len)
+          {
+            if (_onReply(_data, _len, false))
+              anyOk = true;
+            if (rpcKind != sab::WsRpcKind::Snapshot)
+            {
+              done = true;
+              return;
+            }
+            // SnapshotChunk wire layout: 16B MsgHeader + u64 world_epoch +
+            // u32 chunk_index + u32 total_chunks.
+            if (_len >= kMsgHeaderBytes + 16u)
+            {
+              const uint32_t chunkIdx =
+                  sab::ReadU32LE(_data + kMsgHeaderBytes + 8u);
+              const uint32_t totalChunks =
+                  sab::ReadU32LE(_data + kMsgHeaderBytes + 12u);
+              if (totalChunks == 0u || chunkIdx + 1u >= totalChunks)
+                done = true;
+            }
+            else
+            {
+              done = true;
+            }
+          };
+
+          // Drain any already-buffered replies for reqId first.
+          auto pit = this->pendingReplies_.find(reqId);
+          if (pit != this->pendingReplies_.end())
+          {
+            auto chunks = std::move(pit->second);
+            this->pendingReplies_.erase(pit);
+            for (const auto &buf : chunks)
+            {
+              handleReplyPayload(buf.data(), buf.size());
+              if (done)
+                break;
+            }
+          }
+
+          if (this->replyScratch_.size() < 65536u)
+            this->replyScratch_.resize(65536u);
+
+          while (!done && this->IsOpen())
+          {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+              break;
+            const auto remMs64 = std::chrono::duration_cast<
+                std::chrono::milliseconds>(deadline - now).count();
+            const int32_t remMs = (remMs64 <= 0)
+                ? 1
+                : (remMs64 > 0x7FFFFFFF ? 0x7FFFFFFF
+                                        : static_cast<int32_t>(remMs64));
+
+            uint32_t mtRk = 0u;
+            uint32_t gotReqId = 0u;
+            uint32_t payloadLen = 0u;
+            int rc = sab::EmSabWaitPopRenToSim(
+                &mtRk, &gotReqId,
+                this->replyScratch_.data(),
+                static_cast<uint32_t>(this->replyScratch_.size()),
+                &payloadLen, remMs);
+            if (rc == -2)
+            {
+              this->replyScratch_.resize(payloadLen);
+              rc = sab::EmSabWaitPopRenToSim(
+                  &mtRk, &gotReqId,
+                  this->replyScratch_.data(),
+                  static_cast<uint32_t>(this->replyScratch_.size()),
+                  &payloadLen, 0);
+            }
+            if (rc <= 0)
+              break;
+
+            const auto msgType = static_cast<sab::WsMsgType>(mtRk & 0xFFu);
+            if (msgType == sab::WsMsgType::RpcReply)
+            {
+              if (gotReqId == reqId)
+              {
+                handleReplyPayload(this->replyScratch_.data(), payloadLen);
+              }
+              else if (static_cast<int32_t>(gotReqId - reqId) > 0 &&
+                       this->pendingReplies_.size() < 64u)
+              {
+                std::vector<uint8_t> saved(
+                    this->replyScratch_.data(),
+                    this->replyScratch_.data() + payloadLen);
+                this->pendingReplies_[gotReqId].push_back(std::move(saved));
+              }
+            }
+          }
+
+          return anyOk;
+        }
+#else  // !__EMSCRIPTEN__
         /// \brief Zero-copy reply sink passed to DirectQueryCallback.
         /// Allows server queryables to serialize directly into a Zenoh SHM
         /// buffer without allocating an intermediate heap vector.
@@ -600,6 +914,7 @@ namespace gz
           z_drop(z_move(handler));
           return anyOk;
         }
+#endif  // __EMSCRIPTEN__
 
         /// \brief Overload of QueryDirect taking a std::vector<uint8_t> request.
         public: bool QueryDirect(
@@ -813,6 +1128,27 @@ namespace gz
               _timeoutMs) && decoded;
         }
 
+#ifdef __EMSCRIPTEN__
+        private: struct SubEntry
+        {
+          std::string keyExpr;
+          SampleCallback cb;
+        };
+
+        private: std::atomic<bool> open_{false};
+        private: bool hasShm_ = false;
+        private: std::string endpoint_;
+        private: std::mutex pubMtx_;
+        private: std::mutex subMtx_;
+        private: std::mutex rpcMtx_;
+        private: std::atomic<uint64_t> nextSubId_{1};
+        private: std::atomic<uint32_t> nextReqId_{1};
+        private: std::vector<std::shared_ptr<Publisher>> pubs_;
+        private: std::unordered_map<uint64_t, SubEntry> subs_;
+        private: std::unordered_map<uint32_t, std::deque<std::vector<uint8_t>>>
+                     pendingReplies_;
+        private: std::vector<uint8_t> replyScratch_;
+#else  // !__EMSCRIPTEN__
         private: void MakeBytes(
             const uint8_t *_data, size_t _len, bool _preferShm,
             z_owned_bytes_t *_out)
@@ -982,6 +1318,7 @@ namespace gz
         private: std::vector<std::shared_ptr<Publisher>> pubs_;
         private: std::vector<std::shared_ptr<SubState>> subs_;
         private: std::vector<std::unique_ptr<QueryableState>> queryables_;
+#endif  // __EMSCRIPTEN__
       };
     }  // namespace remote
     }

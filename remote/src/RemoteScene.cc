@@ -17,12 +17,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+#ifndef __EMSCRIPTEN__
+  #include <condition_variable>
+  #include <thread>
+#endif
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -65,8 +67,21 @@ namespace
 
   /// \brief Persistent reusable thread pool for parallel per-worker
   /// CallSensorBatch() dispatch (zero per-frame thread creation overhead).
+  /// Under single-threaded Emscripten, executes sequentially without threads.
   class SensorDispatchPool
   {
+#ifdef __EMSCRIPTEN__
+    public: void EnsureThreads(size_t) {}
+    public: void RunParallel(std::vector<std::function<void()>> &_tasks)
+    {
+      for (auto &fn : _tasks)
+      {
+        if (fn)
+          fn();
+      }
+    }
+    public: void Shutdown() {}
+#else
     public: ~SensorDispatchPool() { this->Shutdown(); }
 
     public: void EnsureThreads(size_t _count)
@@ -169,6 +184,7 @@ namespace
     private: std::deque<std::function<void()>> queue_;
     private: std::vector<std::thread> threads_;
     private: bool stopping_ = false;
+#endif  // __EMSCRIPTEN__
   };
 }  // namespace
 

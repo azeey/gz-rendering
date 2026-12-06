@@ -20,11 +20,13 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
-#include <thread>
+#ifndef __EMSCRIPTEN__
+  #include <thread>
+#endif
 #include <unordered_set>
 #include <vector>
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
   #include <csignal>
   #include <spawn.h>
   #include <sys/wait.h>
@@ -73,7 +75,7 @@ class gz::rendering::RemoteRenderEnginePrivate
   public: std::vector<std::shared_ptr<remote::SensorWorkerConnection>>
               sensorWorkers;
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
   public: pid_t spawnedPid = -1;
 #endif
 };
@@ -389,6 +391,7 @@ bool RemoteRenderEngine::LoadImpl(
       if (!this->EnsureConnected(this->dataPtr->connectTimeoutMs) &&
           this->dataPtr->autoSpawn)
       {
+#ifndef __EMSCRIPTEN__
         if (this->SpawnRendererProcess())
         {
           for (int attempt = 0; attempt < 25; ++attempt)
@@ -398,6 +401,7 @@ bool RemoteRenderEngine::LoadImpl(
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
           }
         }
+#endif
       }
     }
     else
@@ -637,6 +641,13 @@ bool RemoteRenderEngine::EnsureSensorWorkersConnected(uint64_t _timeoutMs)
   }
   else if (pendingExtra.size() > 1u)
   {
+#ifdef __EMSCRIPTEN__
+    for (const auto &w : pendingExtra)
+    {
+      if (!handshakeOne(w))
+        allConnected = false;
+    }
+#else
     std::vector<std::atomic<bool>> results(pendingExtra.size());
     std::vector<std::thread> threads;
     threads.reserve(pendingExtra.size());
@@ -658,6 +669,7 @@ bool RemoteRenderEngine::EnsureSensorWorkersConnected(uint64_t _timeoutMs)
       if (!results[i].load(std::memory_order_acquire))
         allConnected = false;
     }
+#endif
   }
 
   return allConnected;
@@ -848,8 +860,8 @@ void RemoteRenderEngine::Destroy()
 //////////////////////////////////////////////////
 bool RemoteRenderEngine::SpawnRendererProcess()
 {
-#ifdef _WIN32
-  gzwarn << "[gz-rendering-remote] auto_spawn not yet implemented on Windows."
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+  gzwarn << "[gz-rendering-remote] auto_spawn not supported on this platform."
          << std::endl;
   return false;
 #else
@@ -889,7 +901,7 @@ bool RemoteRenderEngine::SpawnRendererProcess()
 //////////////////////////////////////////////////
 void RemoteRenderEngine::StopRendererProcess()
 {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
   std::lock_guard<std::mutex> lk(this->dataPtr->mtx);
   if (this->dataPtr->spawnedPid > 0)
   {

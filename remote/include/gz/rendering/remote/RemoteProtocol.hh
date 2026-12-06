@@ -324,11 +324,12 @@ namespace gz
       /// \brief Backing memory transport for zero-copy external sensor planes.
       enum class BufferKind : uint8_t
       {
-        InlineCpu     = 0,  // Inline std::vector payload in SensorResultItem
-        PosixShmRing  = 1,  // Cross-platform 4-slot POSIX/Win32 SHM ring
-        IosurfaceRing = 2,  // macOS unified GPU+CPU IOSurface 4-slot ring
-        DmaBufRing    = 3,  // Linux DMA-BUF ring contract (FD + sync timeline)
-        CudaIpcRing   = 4,  // CUDA IPC ring contract (future)
+        InlineCpu         = 0,  // Inline std::vector payload in SensorResultItem
+        PosixShmRing      = 1,  // Cross-platform 4-slot POSIX/Win32 SHM ring
+        IosurfaceRing     = 2,  // macOS unified GPU+CPU IOSurface 4-slot ring
+        DmaBufRing        = 3,  // Linux DMA-BUF ring contract (FD + sync timeline)
+        CudaIpcRing       = 4,  // CUDA IPC ring contract (future)
+        SharedArrayBuffer = 5,  // Browser SharedArrayBuffer 4-slot sub-ring (Wasm)
       };
 
       enum VisualFlagBits : uint32_t

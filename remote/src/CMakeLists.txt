@@ -21,27 +21,30 @@ target_link_libraries(${remote_target}
     gz-math::eigen3
   PRIVATE
     gz-plugin::register
-    zenohc::lib
 )
 
-if (UNIX AND NOT APPLE)
-  target_link_libraries(${remote_target} PRIVATE rt)
-endif()
+if (NOT EMSCRIPTEN)
+  target_link_libraries(${remote_target} PRIVATE zenohc::lib)
 
-# Ensure libzenohc directory is in INSTALL_RPATH so dlopen resolves it cleanly
-get_target_property(_zenoh_loc zenohc::lib IMPORTED_LOCATION)
-if (NOT _zenoh_loc AND TARGET __zenohc_shared)
-  get_target_property(_zenoh_loc __zenohc_shared IMPORTED_LOCATION)
-endif()
-if (_zenoh_loc)
-  get_filename_component(_zenoh_lib_dir "${_zenoh_loc}" DIRECTORY)
-  set(remote_target_install_rpath ${CMAKE_INSTALL_RPATH})
-  list(APPEND remote_target_install_rpath "${_zenoh_lib_dir}")
-  set_property(
-    TARGET ${remote_target}
-    PROPERTY INSTALL_RPATH
-    ${remote_target_install_rpath}
-  )
+  if (UNIX AND NOT APPLE)
+    target_link_libraries(${remote_target} PRIVATE rt)
+  endif()
+
+  # Ensure libzenohc directory is in INSTALL_RPATH so dlopen resolves it cleanly
+  get_target_property(_zenoh_loc zenohc::lib IMPORTED_LOCATION)
+  if (NOT _zenoh_loc AND TARGET __zenohc_shared)
+    get_target_property(_zenoh_loc __zenohc_shared IMPORTED_LOCATION)
+  endif()
+  if (_zenoh_loc)
+    get_filename_component(_zenoh_lib_dir "${_zenoh_loc}" DIRECTORY)
+    set(remote_target_install_rpath ${CMAKE_INSTALL_RPATH})
+    list(APPEND remote_target_install_rpath "${_zenoh_lib_dir}")
+    set_property(
+      TARGET ${remote_target}
+      PROPERTY INSTALL_RPATH
+      ${remote_target_install_rpath}
+    )
+  endif()
 endif()
 
 # Install plugin into engine-plugins directory (same convention as ogre2)

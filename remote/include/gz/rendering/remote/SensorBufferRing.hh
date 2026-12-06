@@ -18,6 +18,7 @@
 #define GZ_RENDERING_REMOTE_SENSORBUFFERRING_HH_
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstddef>
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -32,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "gz/rendering/config.hh"
 #include "gz/rendering/remote/RemoteProtocol.hh"
@@ -41,6 +44,8 @@
     #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
+#elif defined(__EMSCRIPTEN__)
+  #include <emscripten.h>
 #else
   #include <cerrno>
   #include <fcntl.h>
@@ -402,10 +407,99 @@ namespace gz
         return oss.str();
       }
 
+      /// \brief Format a SharedArrayBuffer sensor sub-ring pool_name
+      /// ("sab:<pool_byte_offset>:<pool_byte_size>").
+      inline std::string MakeSabPoolName(
+          uint64_t _byteOffset, uint64_t _byteSize)
+      {
+        return "sab:" + std::to_string(_byteOffset) + ":" +
+               std::to_string(_byteSize);
+      }
+
+      /// \brief Strictly parse a SharedArrayBuffer sensor sub-ring pool_name
+      /// ("sab:<pool_byte_offset>:<pool_byte_size>"). Validates 256-byte offset
+      /// alignment and minimum header size.
+      inline bool ParseSabPoolName(
+          std::string_view _poolName,
+          uint64_t &_outOffset,
+          uint64_t &_outSize)
+      {
+        if (_poolName.size() < 7u || _poolName.substr(0, 4) != "sab:")
+          return false;
+        const size_t colon = _poolName.find(':', 4u);
+        if (colon == std::string_view::npos || colon == 4u ||
+            colon + 1u >= _poolName.size())
+        {
+          return false;
+        }
+        auto parseU64 = [](std::string_view _tok, uint64_t &_val) -> bool
+        {
+          if (_tok.empty())
+            return false;
+          uint64_t acc = 0;
+          constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+          for (char c : _tok)
+          {
+            if (c < '0' || c > '9')
+              return false;
+            const uint64_t digit = static_cast<uint64_t>(c - '0');
+            if (acc > (kMax - digit) / 10ull)
+              return false;
+            acc = acc * 10ull + digit;
+          }
+          _val = acc;
+          return true;
+        };
+        uint64_t off = 0;
+        uint64_t sz = 0;
+        if (!parseU64(_poolName.substr(4u, colon - 4u), off) ||
+            !parseU64(_poolName.substr(colon + 1u), sz))
+        {
+          return false;
+        }
+        if ((off & 255ull) != 0ull || sz < sizeof(SensorBufferPoolHeader))
+          return false;
+        if (off > std::numeric_limits<uint64_t>::max() - sz)
+          return false;
+        _outOffset = off;
+        _outSize = sz;
+        return true;
+      }
+
+#ifndef __EMSCRIPTEN__
+      namespace detail
+      {
+        struct NativeSabSensorSlab
+        {
+          std::mutex mtx;
+          uint8_t *base = nullptr;
+          size_t bytes = 0;
+        };
+
+        inline NativeSabSensorSlab &GetNativeSabSensorSlab()
+        {
+          static NativeSabSensorSlab slab;
+          return slab;
+        }
+      }  // namespace detail
+
+      /// \brief Register a caller-owned in-memory slab simulating browser
+      /// `sab_sensor_pool` for native C++ unit/stress tests of
+      /// BufferKind::SharedArrayBuffer. Pass (nullptr, 0) to clear.
+      inline void SetNativeSabSensorPoolSlab(uint8_t *_base, size_t _bytes)
+      {
+        auto &slab = detail::GetNativeSabSensorSlab();
+        std::lock_guard<std::mutex> lk(slab.mtx);
+        slab.base = _base;
+        slab.bytes = _bytes;
+      }
+#endif
+
       /// \brief Resolve preferred external sensor buffer kind from
-      /// GZ_RENDERING_REMOTE_SENSOR_BUFFER ("auto" | "iosurface" | "shm" | "inline").
-      /// Defaults to IosurfaceRing on macOS (falling back to PosixShmRing if
-      /// unavailable) and PosixShmRing on Linux/Windows.
+      /// GZ_RENDERING_REMOTE_SENSOR_BUFFER ("auto" | "iosurface" | "shm" | "sab" | "inline").
+      /// Defaults to SharedArrayBuffer on Emscripten, IosurfaceRing on macOS
+      /// (falling back to PosixShmRing if unavailable), and PosixShmRing on
+      /// Linux/Windows.
       inline BufferKind PreferredSensorBufferKind()
       {
         if (const char *env = std::getenv("GZ_RENDERING_REMOTE_SENSOR_BUFFER"))
@@ -415,6 +509,8 @@ namespace gz
               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
           if (v == "inline" || v == "off" || v == "0")
             return BufferKind::InlineCpu;
+          if (v == "sab" || v == "shared_array_buffer")
+            return BufferKind::SharedArrayBuffer;
           if (v == "shm" || v == "posix" || v == "posix_shm")
             return BufferKind::PosixShmRing;
           if (v == "iosurface" || v == "metal")
@@ -428,7 +524,9 @@ namespace gz
 #endif
           }
         }
-#ifdef __APPLE__
+#ifdef __EMSCRIPTEN__
+        return BufferKind::SharedArrayBuffer;
+#elif defined(__APPLE__)
         return detail::MacIosurfaceApi::Get().available
             ? BufferKind::IosurfaceRing
             : BufferKind::PosixShmRing;
@@ -514,7 +612,14 @@ namespace gz
           if (_shmName.empty())
             return false;
 
-#ifdef _WIN32
+#ifdef __EMSCRIPTEN__
+          (void)_poolId;
+          (void)_generation;
+          (void)headerRegion;
+          (void)slotBytes;
+          (void)totalBytes;
+          return false;
+#elif defined(_WIN32)
           const std::string winName =
               detail::NormalizeSensorWinShmName(_shmName);
           HANDLE mapping = CreateFileMappingA(
@@ -562,12 +667,49 @@ namespace gz
           this->fd_ = fd;
           this->poolName_ = posixName;
 #endif
+#ifndef __EMSCRIPTEN__
           this->base_ = static_cast<uint8_t *>(ptr);
           this->mappedBytes_ = static_cast<size_t>(totalBytes);
+          this->ownsMapping_ = true;
           this->kind_ = BufferKind::PosixShmRing;
           this->iosurfaceId_ = 0;
           this->InitHeader(_poolId, _generation, this->kind_,
-                           slotBytes, totalBytes, 0u);
+                           slotBytes, totalBytes, 0u, headerRegion);
+          return true;
+#endif
+        }
+
+        /// \brief Initialize a 4-slot BufferKind::SharedArrayBuffer sub-ring
+        /// inside a caller-owned flat slab at _poolOffset (256-byte aligned),
+        /// using the exact 256-byte header + 64-byte aligned slots layout
+        /// shared with browser `sab_sensor_pool` (Bevy Wasm producer).
+        public: bool CreateInSlab(
+            uint8_t *_slabBase,
+            size_t _slabBytes,
+            uint64_t _poolOffset,
+            uint32_t _poolId,
+            uint64_t _minSlotBytes,
+            uint32_t _generation = 1u)
+        {
+          this->Close(true);
+          if (!_slabBase || _minSlotBytes == 0 || (_poolOffset & 255ull) != 0ull)
+            return false;
+          const uint64_t headerRegion = sizeof(SensorBufferPoolHeader);
+          const uint64_t slotBytes =
+              AlignSensorBytes(_minSlotBytes, kSensorRingPlaneAlign);
+          const uint64_t totalBytes =
+              headerRegion + slotBytes * static_cast<uint64_t>(kSensorRingSlots);
+          if (_poolOffset > _slabBytes || totalBytes > _slabBytes - _poolOffset)
+            return false;
+
+          this->base_ = _slabBase + _poolOffset;
+          this->mappedBytes_ = static_cast<size_t>(totalBytes);
+          this->ownsMapping_ = false;
+          this->kind_ = BufferKind::SharedArrayBuffer;
+          this->iosurfaceId_ = 0;
+          this->poolName_ = MakeSabPoolName(_poolOffset, totalBytes);
+          this->InitHeader(_poolId, _generation, this->kind_,
+                           slotBytes, totalBytes, 0u, headerRegion);
           return true;
         }
 
@@ -594,11 +736,14 @@ namespace gz
 #endif
           if (this->base_)
           {
+            if (this->ownsMapping_)
+            {
 #ifdef _WIN32
-            UnmapViewOfFile(this->base_);
-#else
-            munmap(this->base_, this->mappedBytes_);
+              UnmapViewOfFile(this->base_);
+#elif !defined(__EMSCRIPTEN__)
+              munmap(this->base_, this->mappedBytes_);
 #endif
+            }
             this->base_ = nullptr;
             this->mappedBytes_ = 0;
           }
@@ -609,15 +754,18 @@ namespace gz
             this->handle_ = nullptr;
           }
           (void)_unlink;
-#else
+#elif !defined(__EMSCRIPTEN__)
           if (this->fd_ >= 0)
           {
             ::close(this->fd_);
             this->fd_ = -1;
           }
-          if (_unlink && !this->poolName_.empty())
+          if (_unlink && this->ownsMapping_ && !this->poolName_.empty())
             shm_unlink(this->poolName_.c_str());
+#else
+          (void)_unlink;
 #endif
+          this->ownsMapping_ = false;
           this->poolName_.clear();
           this->kind_ = BufferKind::InlineCpu;
           this->poolId_ = 0;
@@ -781,7 +929,8 @@ namespace gz
             BufferKind _kind,
             uint64_t _slotBytes,
             uint64_t _totalBytes,
-            uint32_t _iosurfaceId)
+            uint32_t _iosurfaceId,
+            uint64_t _headerRegion = kSensorRingSlotAlign)
         {
           this->poolId_ = _poolId;
           this->generation_ = _generation;
@@ -810,13 +959,14 @@ namespace gz
             hdr->slot_writing[i].store(0u, std::memory_order_relaxed);
             hdr->slot_frame_seq[i].store(0ull, std::memory_order_relaxed);
             hdr->slot_offsets[i] =
-                kSensorRingSlotAlign + static_cast<uint64_t>(i) * _slotBytes;
+                _headerRegion + static_cast<uint64_t>(i) * _slotBytes;
           }
           std::atomic_thread_fence(std::memory_order_release);
         }
 
         private: uint8_t *base_ = nullptr;
         private: size_t mappedBytes_ = 0;
+        private: bool ownsMapping_ = false;
         private: BufferKind kind_ = BufferKind::InlineCpu;
         private: uint32_t poolId_ = 0;
         private: uint32_t generation_ = 0;
@@ -831,7 +981,7 @@ namespace gz
 #endif
 #ifdef _WIN32
         private: HANDLE handle_ = nullptr;
-#else
+#elif !defined(__EMSCRIPTEN__)
         private: int fd_ = -1;
 #endif
       };
@@ -893,11 +1043,125 @@ namespace gz
 #endif
           }
 
+          if (_desc.kind == BufferKind::SharedArrayBuffer)
+          {
+            uint64_t sabOffset = 0;
+            uint64_t sabSize = 0;
+            if (!ParseSabPoolName(_desc.pool_name, sabOffset, sabSize))
+              return false;
+#ifdef __EMSCRIPTEN__
+            if (sabOffset > 0xFFFFFFFFull || sabSize > 0xFFFFFFFFull ||
+                sabOffset + sabSize > 0xFFFFFFFFull)
+            {
+              return false;
+            }
+            uint32_t outSlotSize = 0u;
+            uint32_t outSlotOffsets[kSensorRingSlots] = {0u, 0u, 0u, 0u};
+            const int ok = EM_ASM_INT({
+              const sab =
+                  (typeof globalThis !== 'undefined' && globalThis.__gzSabSensorPool) ||
+                  (typeof Module !== 'undefined' && Module.__gzSabSensorPool) || null;
+              if (!sab || !(sab instanceof SharedArrayBuffer)) return 0;
+              const off = $0 >>> 0;
+              const sz = $1 >>> 0;
+              const outSlotSizePtr = $2 >>> 0;
+              const outOffsetsPtr = $3 >>> 0;
+              if ((off & 255) !== 0 || sz < 256 || off + sz > sab.byteLength) {
+                return 0;
+              }
+              let st = globalThis.__gzSabSensorPoolState;
+              if (!st || st.sab !== sab) {
+                st = ({
+                  sab: sab,
+                  i32: new Int32Array(sab),
+                  u8: new Uint8Array(sab),
+                  dv: new DataView(sab)
+                });
+                globalThis.__gzSabSensorPoolState = st;
+              }
+              const i32 = st.i32;
+              const dv = st.dv;
+              const baseI32 = off >>> 2;
+              // Acquire fence via Atomics.load on magic.
+              const magic = Atomics.load(i32, baseI32) >>> 0;
+              if (magic !== 0x475A5342) return 0;
+              const version = dv.getUint32(off + 4, true);
+              const slotCount = dv.getUint32(off + 20, true);
+              const slotSizeLo = dv.getUint32(off + 24, true);
+              const slotSizeHi = dv.getUint32(off + 28, true);
+              const totalLo = dv.getUint32(off + 32, true);
+              const totalHi = dv.getUint32(off + 36, true);
+              if (version !== 1 || slotCount !== 4 ||
+                  slotSizeHi !== 0 || slotSizeLo === 0 ||
+                  totalHi !== 0 || totalLo > sz) {
+                return 0;
+              }
+              for (let i = 0; i < 4; ++i) {
+                const soLo = dv.getUint32(off + 128 + i * 8, true);
+                const soHi = dv.getUint32(off + 128 + i * 8 + 4, true);
+                if (soHi !== 0 || soLo < 256 || soLo > sz || slotSizeLo > sz - soLo) {
+                  return 0;
+                }
+                HEAPU32[(outOffsetsPtr >> 2) + i] = soLo >>> 0;
+              }
+              HEAPU32[outSlotSizePtr >> 2] = slotSizeLo >>> 0;
+              return 1;
+            },
+            static_cast<int32_t>(sabOffset),
+            static_cast<int32_t>(sabSize),
+            reinterpret_cast<uintptr_t>(&outSlotSize),
+            reinterpret_cast<uintptr_t>(outSlotOffsets));
+            if (!ok)
+              return false;
+            this->sabOpen_ = true;
+            this->sabOffset_ = sabOffset;
+            this->sabSize_ = sabSize;
+            this->sabSlotSize_ = outSlotSize;
+            for (uint32_t i = 0; i < kSensorRingSlots; ++i)
+              this->sabSlotOffsets_[i] = outSlotOffsets[i];
+            this->mappedBytes_ = static_cast<size_t>(sabSize);
+            this->kind_ = BufferKind::SharedArrayBuffer;
+            this->poolId_ = _desc.pool_id;
+            this->generation_ = _desc.generation;
+            this->iosurfaceId_ = 0;
+            this->poolName_ = _desc.pool_name;
+            return true;
+#else
+            uint8_t *slabBase = nullptr;
+            size_t slabBytes = 0;
+            {
+              auto &slab = detail::GetNativeSabSensorSlab();
+              std::lock_guard<std::mutex> lk(slab.mtx);
+              slabBase = slab.base;
+              slabBytes = slab.bytes;
+            }
+            if (!slabBase || sabOffset > slabBytes ||
+                sabSize > slabBytes - sabOffset)
+            {
+              return false;
+            }
+            uint8_t *subPtr = slabBase + sabOffset;
+            if (!ValidateHeader(subPtr, static_cast<size_t>(sabSize)))
+              return false;
+            this->base_ = subPtr;
+            this->mappedBytes_ = static_cast<size_t>(sabSize);
+            this->ownsMapping_ = false;
+            this->kind_ = BufferKind::SharedArrayBuffer;
+            this->poolId_ = _desc.pool_id;
+            this->generation_ = _desc.generation;
+            this->iosurfaceId_ = 0;
+            this->poolName_ = _desc.pool_name;
+            return true;
+#endif
+          }
+
           if (_desc.kind == BufferKind::PosixShmRing)
           {
             if (_desc.pool_name.empty())
               return false;
-#ifdef _WIN32
+#ifdef __EMSCRIPTEN__
+            return false;
+#elif defined(_WIN32)
             const std::string winName =
                 detail::NormalizeSensorWinShmName(_desc.pool_name);
             HANDLE mapping = OpenFileMappingA(
@@ -937,6 +1201,7 @@ namespace gz
             this->handle_ = mapping;
             this->base_ = static_cast<uint8_t *>(ptr);
             this->mappedBytes_ = static_cast<size_t>(totalBytes);
+            this->ownsMapping_ = true;
             this->poolName_ = detail::NormalizeSensorShmName(_desc.pool_name);
 #else
             const std::string posixName =
@@ -968,13 +1233,16 @@ namespace gz
             this->fd_ = fd;
             this->base_ = static_cast<uint8_t *>(ptr);
             this->mappedBytes_ = totalBytes;
+            this->ownsMapping_ = true;
             this->poolName_ = posixName;
 #endif
+#ifndef __EMSCRIPTEN__
             this->kind_ = BufferKind::PosixShmRing;
             this->poolId_ = _desc.pool_id;
             this->generation_ = _desc.generation;
             this->iosurfaceId_ = 0;
             return true;
+#endif
           }
 
           return false;
@@ -996,11 +1264,14 @@ namespace gz
 #endif
           if (this->base_)
           {
+            if (this->ownsMapping_)
+            {
 #ifdef _WIN32
-            UnmapViewOfFile(this->base_);
-#else
-            munmap(this->base_, this->mappedBytes_);
+              UnmapViewOfFile(this->base_);
+#elif !defined(__EMSCRIPTEN__)
+              munmap(this->base_, this->mappedBytes_);
 #endif
+            }
             this->base_ = nullptr;
             this->mappedBytes_ = 0;
           }
@@ -1010,20 +1281,40 @@ namespace gz
             CloseHandle(this->handle_);
             this->handle_ = nullptr;
           }
-#else
+#elif !defined(__EMSCRIPTEN__)
           if (this->fd_ >= 0)
           {
             ::close(this->fd_);
             this->fd_ = -1;
           }
 #endif
+#ifdef __EMSCRIPTEN__
+          this->sabOpen_ = false;
+          this->sabOffset_ = 0;
+          this->sabSize_ = 0;
+          this->sabSlotSize_ = 0;
+          this->sabSlotOffsets_.fill(0);
+          {
+            std::lock_guard<std::mutex> lk(this->sabStagingMtx_);
+            for (auto &v : this->sabSlotStaging_)
+              v.clear();
+          }
+#endif
+          this->ownsMapping_ = false;
           this->kind_ = BufferKind::InlineCpu;
           this->poolId_ = 0;
           this->generation_ = 0;
           this->poolName_.clear();
         }
 
-        public: bool IsOpen() const { return this->base_ != nullptr; }
+        public: bool IsOpen() const
+        {
+#ifdef __EMSCRIPTEN__
+          return this->sabOpen_ || this->base_ != nullptr;
+#else
+          return this->base_ != nullptr;
+#endif
+        }
         public: BufferKind Kind() const { return this->kind_; }
         public: uint32_t PoolId() const { return this->poolId_; }
         public: uint32_t Generation() const { return this->generation_; }
@@ -1040,7 +1331,7 @@ namespace gz
 
         public: bool Matches(const ExternalBufferDescriptor &_desc) const
         {
-          if (!this->base_ || this->kind_ != _desc.kind ||
+          if (!this->IsOpen() || this->kind_ != _desc.kind ||
               this->poolId_ != _desc.pool_id ||
               this->generation_ != _desc.generation)
           {
@@ -1053,6 +1344,8 @@ namespace gz
             return this->poolName_ ==
                    detail::NormalizeSensorShmName(_desc.pool_name);
           }
+          if (this->kind_ == BufferKind::SharedArrayBuffer)
+            return this->poolName_ == _desc.pool_name;
           return false;
         }
 
@@ -1062,10 +1355,101 @@ namespace gz
             const ExternalBufferDescriptor &_desc,
             SensorBufferView &_outView)
         {
-          if (!this->base_ || !_desc.IsExternal() || !this->Matches(_desc))
+          if (!this->IsOpen() || !_desc.IsExternal() || !this->Matches(_desc))
             return false;
           const uint32_t s = _desc.slot_index;
           if (s >= kSensorRingSlots)
+            return false;
+
+#ifdef __EMSCRIPTEN__
+          if (this->sabOpen_)
+          {
+            const uint64_t slotStart = this->sabSlotOffsets_[s];
+            const uint64_t slotSize = this->sabSlotSize_;
+            if (_desc.byte_offset < slotStart ||
+                _desc.byte_offset > slotStart + slotSize ||
+                _desc.byte_length > (slotStart + slotSize) - _desc.byte_offset ||
+                slotStart + slotSize > this->sabSize_)
+            {
+              return false;
+            }
+            uint8_t *dstPtr = nullptr;
+            {
+              std::lock_guard<std::mutex> lk(this->sabStagingMtx_);
+              auto &staging = this->sabSlotStaging_[s];
+              if (staging.size() != static_cast<size_t>(slotSize))
+                staging.resize(static_cast<size_t>(slotSize));
+              dstPtr = staging.data() +
+                  static_cast<size_t>(_desc.byte_offset - slotStart);
+            }
+            const uint32_t absOff =
+                static_cast<uint32_t>(this->sabOffset_ + _desc.byte_offset);
+            const uint32_t expLo =
+                static_cast<uint32_t>(_desc.frame_seq & 0xFFFFFFFFull);
+            const uint32_t expHi =
+                static_cast<uint32_t>((_desc.frame_seq >> 32) & 0xFFFFFFFFull);
+            const int ok = EM_ASM_INT({
+              const st = globalThis.__gzSabSensorPoolState;
+              if (!st) return 0;
+              const subOff = $0 >>> 0;
+              const slot = $1 >>> 0;
+              const expLo = $2 >>> 0;
+              const expHi = $3 >>> 0;
+              const absOff = $4 >>> 0;
+              const byteLen = $5 >>> 0;
+              const dstPtr = $6 >>> 0;
+
+              const i32 = st.i32;
+              const u8 = st.u8;
+              const baseI32 = subOff >>> 2;
+              const pinIdx = baseI32 + 16 + slot;       // offset 64 + 4*slot
+              const wrIdx = baseI32 + 20 + slot;        // offset 80 + 4*slot
+              const seqIdx = baseI32 + 24 + slot * 2;   // offset 96 + 8*slot
+
+              // Dekker R1/R2: increment pin count before checking writer & seq.
+              Atomics.add(i32, pinIdx, 1);
+              const writing = Atomics.load(i32, wrIdx);
+              const seqLo = Atomics.load(i32, seqIdx) >>> 0;
+              const seqHi = Atomics.load(i32, seqIdx + 1) >>> 0;
+              if (writing !== 0 || seqLo !== expLo || seqHi !== expHi) {
+                let cur = Atomics.load(i32, pinIdx);
+                while (cur > 0 &&
+                       Atomics.compareExchange(i32, pinIdx, cur, cur - 1) !== cur) {
+                  cur = Atomics.load(i32, pinIdx);
+                }
+                return 0;
+              }
+              if (byteLen > 0) {
+                HEAPU8.set(u8.subarray(absOff, absOff + byteLen), dstPtr);
+              }
+              return 1;
+            },
+            static_cast<int32_t>(this->sabOffset_),
+            static_cast<int32_t>(s),
+            static_cast<int32_t>(expLo),
+            static_cast<int32_t>(expHi),
+            static_cast<int32_t>(absOff),
+            static_cast<int32_t>(_desc.byte_length),
+            reinterpret_cast<uintptr_t>(dstPtr));
+            if (!ok)
+              return false;
+
+            _outView.data = dstPtr;
+            _outView.byte_length = _desc.byte_length;
+            _outView.width = _desc.width;
+            _outView.height = _desc.height;
+            _outView.stride_bytes = _desc.stride_bytes;
+            _outView.pixel_format = _desc.pixel_format;
+            _outView.slot_index = s;
+            _outView.frame_seq = _desc.frame_seq;
+            _outView.kind = this->kind_;
+            _outView.iosurface_id = 0;
+            _outView.native_handle = nullptr;
+            _outView.descriptor = _desc;
+            return true;
+          }
+#endif
+          if (!this->base_)
             return false;
 
           auto *hdr = reinterpret_cast<SensorBufferPoolHeader *>(this->base_);
@@ -1107,7 +1491,30 @@ namespace gz
         /// \brief Release one pin reference on _slotIndex.
         public: void ReleaseSlot(uint32_t _slotIndex)
         {
-          if (!this->base_ || _slotIndex >= kSensorRingSlots)
+          if (_slotIndex >= kSensorRingSlots)
+            return;
+#ifdef __EMSCRIPTEN__
+          if (this->sabOpen_)
+          {
+            EM_ASM({
+              const st = globalThis.__gzSabSensorPoolState;
+              if (!st) return;
+              const subOff = $0 >>> 0;
+              const slot = $1 >>> 0;
+              const i32 = st.i32;
+              const pinIdx = (subOff >>> 2) + 16 + slot;
+              let cur = Atomics.load(i32, pinIdx);
+              while (cur > 0 &&
+                     Atomics.compareExchange(i32, pinIdx, cur, cur - 1) !== cur) {
+                cur = Atomics.load(i32, pinIdx);
+              }
+            },
+            static_cast<int32_t>(this->sabOffset_),
+            static_cast<int32_t>(_slotIndex));
+            return;
+          }
+#endif
+          if (!this->base_)
             return;
           auto *hdr = reinterpret_cast<SensorBufferPoolHeader *>(this->base_);
           uint32_t cur =
@@ -1150,17 +1557,28 @@ namespace gz
 
         private: uint8_t *base_ = nullptr;
         private: size_t mappedBytes_ = 0;
+        private: bool ownsMapping_ = false;
         private: BufferKind kind_ = BufferKind::InlineCpu;
         private: uint32_t poolId_ = 0;
         private: uint32_t generation_ = 0;
         private: uint32_t iosurfaceId_ = 0;
         private: std::string poolName_;
+#ifdef __EMSCRIPTEN__
+        private: bool sabOpen_ = false;
+        private: uint64_t sabOffset_ = 0;
+        private: uint64_t sabSize_ = 0;
+        private: uint64_t sabSlotSize_ = 0;
+        private: std::array<uint64_t, kSensorRingSlots> sabSlotOffsets_{};
+        private: std::mutex sabStagingMtx_;
+        private: std::array<std::vector<uint8_t>, kSensorRingSlots>
+                     sabSlotStaging_;
+#endif
 #ifdef __APPLE__
         private: void *iosurface_ = nullptr;
 #endif
 #ifdef _WIN32
         private: HANDLE handle_ = nullptr;
-#else
+#elif !defined(__EMSCRIPTEN__)
         private: int fd_ = -1;
 #endif
       };
@@ -1227,6 +1645,8 @@ namespace gz
             k.iosurface_id = _desc.iosurface_id;
           else if (_desc.kind == BufferKind::PosixShmRing)
             k.pool_name = detail::NormalizeSensorShmName(_desc.pool_name);
+          else if (_desc.kind == BufferKind::SharedArrayBuffer)
+            k.pool_name = _desc.pool_name;
           return k;
         }
 

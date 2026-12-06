@@ -34,7 +34,7 @@
     #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
-#else
+#elif !defined(__EMSCRIPTEN__)
   #include <cerrno>
   #include <fcntl.h>
   #include <sys/mman.h>
@@ -272,7 +272,14 @@ namespace gz
               static_cast<size_t>(headerBytes) +
               static_cast<size_t>(slotBytes) * kShmViewportSlots;
 
-#ifdef _WIN32
+#ifdef __EMSCRIPTEN__
+          (void)_generation;
+          (void)stride;
+          (void)slotBytes;
+          (void)headerBytes;
+          (void)totalBytes;
+          return false;
+#elif defined(_WIN32)
           const std::string winName = detail::NormalizeWinShmName(_shmName);
           HANDLE mapping = CreateFileMappingA(
               INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
@@ -320,6 +327,7 @@ namespace gz
           this->fd_ = fd;
           this->shmName_ = posixName;
 #endif
+#ifndef __EMSCRIPTEN__
           this->base_ = static_cast<uint8_t *>(ptr);
           this->mappedBytes_ = totalBytes;
           this->lastWrittenSlot_ = kShmReaderNone;
@@ -348,6 +356,7 @@ namespace gz
           hdr->slot_size_bytes = slotBytes;
           std::atomic_thread_fence(std::memory_order_release);
           return true;
+#endif
         }
 
         public: void Close(bool _unlink = true)
@@ -356,7 +365,7 @@ namespace gz
           {
 #ifdef _WIN32
             UnmapViewOfFile(this->base_);
-#else
+#elif !defined(__EMSCRIPTEN__)
             munmap(this->base_, this->mappedBytes_);
 #endif
             this->base_ = nullptr;
@@ -369,7 +378,7 @@ namespace gz
             this->handle_ = nullptr;
           }
           (void)_unlink;
-#else
+#elif !defined(__EMSCRIPTEN__)
           if (this->fd_ >= 0)
           {
             ::close(this->fd_);
@@ -379,6 +388,8 @@ namespace gz
           {
             shm_unlink(this->shmName_.c_str());
           }
+#else
+          (void)_unlink;
 #endif
           this->shmName_.clear();
           this->lastWrittenSlot_ = kShmReaderNone;
@@ -554,7 +565,7 @@ namespace gz
         private: uint32_t lastWrittenSlot_ = kShmReaderNone;
 #ifdef _WIN32
         private: HANDLE handle_ = nullptr;
-#else
+#elif !defined(__EMSCRIPTEN__)
         private: int fd_ = -1;
 #endif
       };
@@ -619,7 +630,9 @@ namespace gz
           if (_shmName.empty())
             return false;
 
-#ifdef _WIN32
+#ifdef __EMSCRIPTEN__
+          return false;
+#elif defined(_WIN32)
           const std::string winName = detail::NormalizeWinShmName(_shmName);
           HANDLE mapping = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, winName.c_str());
           if (!mapping)
@@ -666,6 +679,7 @@ namespace gz
           this->base_ = static_cast<uint8_t *>(ptr);
           this->mappedBytes_ = totalBytes;
           this->shmName_ = detail::NormalizePosixShmName(_shmName);
+          return true;
 #else
           const std::string posixName = detail::NormalizePosixShmName(_shmName);
           int fd = shm_open(posixName.c_str(), O_RDWR, 0600);
@@ -715,8 +729,8 @@ namespace gz
           this->base_ = static_cast<uint8_t *>(ptr);
           this->mappedBytes_ = totalBytes;
           this->shmName_ = posixName;
-#endif
           return true;
+#endif
         }
 
         public: void Close()
@@ -727,7 +741,7 @@ namespace gz
           {
 #ifdef _WIN32
             UnmapViewOfFile(this->base_);
-#else
+#elif !defined(__EMSCRIPTEN__)
             munmap(this->base_, this->mappedBytes_);
 #endif
             this->base_ = nullptr;
@@ -739,7 +753,7 @@ namespace gz
             CloseHandle(this->handle_);
             this->handle_ = nullptr;
           }
-#else
+#elif !defined(__EMSCRIPTEN__)
           if (this->fd_ >= 0)
           {
             ::close(this->fd_);
@@ -894,7 +908,7 @@ namespace gz
         private: bool holdingSlot_ = false;
 #ifdef _WIN32
         private: HANDLE handle_ = nullptr;
-#else
+#elif !defined(__EMSCRIPTEN__)
         private: int fd_ = -1;
 #endif
       };
