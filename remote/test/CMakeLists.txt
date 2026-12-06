@@ -1,5 +1,6 @@
 set(remote_tests
   remote_shm_ring_TEST.cc
+  remote_sensor_ring_TEST.cc
   remote_protocol_TEST.cc
   remote_scene_TEST.cc
   remote_engine_plugin_TEST.cc

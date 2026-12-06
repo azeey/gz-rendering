@@ -31,6 +31,7 @@
 #include "gz/rendering/config.hh"
 #include "gz/rendering/RenderTypes.hh"
 #include "gz/rendering/remote/RemoteProtocol.hh"
+#include "gz/rendering/remote/SensorBufferRing.hh"
 #include "gz/rendering/remote/ShmViewportRing.hh"
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -291,6 +292,139 @@ namespace gz
       };
 
       using RemoteSceneInterfacePtr = std::shared_ptr<RemoteSceneInterface>;
+
+      /// \brief Identifies a single output plane of a remote sensor for
+      /// zero-copy external buffer handoff (e.g. to rosidl_buffer / ros_gz).
+      enum class SensorPlane : uint8_t
+      {
+        Rgb       = 0,
+        Depth     = 1,
+        Intensity = 2,
+        Thermal   = 3,
+        Semantic  = 4,
+      };
+
+      /// \brief RAII-pinned zero-copy lease on an external GPU/SHM sensor
+      /// buffer plane. Keeps the backing SensorBufferPoolReader mapped and the
+      /// ring slot pinned until Release() or destruction, enabling direct
+      /// handoff to rosidl_buffer / Metal / CUDA consumers without copying.
+      class GZ_RENDERING_REMOTE_IFACE_VISIBLE RemoteSensorBufferLease
+      {
+        public: RemoteSensorBufferLease() = default;
+
+        public: RemoteSensorBufferLease(
+                    std::shared_ptr<SensorBufferPoolReader> _reader,
+                    const SensorBufferView &_view)
+          : reader_(std::move(_reader)), view_(_view), valid_(true)
+        {}
+
+        public: ~RemoteSensorBufferLease() { this->Release(); }
+
+        public: RemoteSensorBufferLease(const RemoteSensorBufferLease &) = delete;
+        public: RemoteSensorBufferLease &operator=(
+                    const RemoteSensorBufferLease &) = delete;
+
+        public: RemoteSensorBufferLease(
+                    RemoteSensorBufferLease &&_other) noexcept
+          : reader_(std::move(_other.reader_)),
+            view_(_other.view_),
+            valid_(_other.valid_)
+        {
+          _other.valid_ = false;
+          _other.view_ = SensorBufferView{};
+        }
+
+        public: RemoteSensorBufferLease &operator=(
+                    RemoteSensorBufferLease &&_other) noexcept
+        {
+          if (this != &_other)
+          {
+            this->Release();
+            this->reader_ = std::move(_other.reader_);
+            this->view_ = _other.view_;
+            this->valid_ = _other.valid_;
+            _other.valid_ = false;
+            _other.view_ = SensorBufferView{};
+          }
+          return *this;
+        }
+
+        public: bool Valid() const { return this->valid_; }
+        public: explicit operator bool() const { return this->valid_; }
+
+        public: const ExternalBufferDescriptor &Descriptor() const
+        {
+          return this->view_.descriptor;
+        }
+        public: const SensorBufferView &View() const { return this->view_; }
+        public: const uint8_t *Data() const
+        {
+          return this->valid_ ? this->view_.data : nullptr;
+        }
+        public: uint64_t ByteLength() const
+        {
+          return this->valid_ ? this->view_.byte_length : 0u;
+        }
+        public: BufferKind Kind() const { return this->view_.kind; }
+        public: uint32_t IosurfaceId() const { return this->view_.iosurface_id; }
+        public: void *NativeHandle() const
+        {
+          return this->valid_ ? this->view_.native_handle : nullptr;
+        }
+
+        /// \brief Release the slot pin and drop the reader reference.
+        public: void Release()
+        {
+          if (this->valid_ && this->reader_)
+            this->reader_->ReleaseSlot(this->view_.slot_index);
+          this->reader_.reset();
+          this->view_ = SensorBufferView{};
+          this->valid_ = false;
+        }
+
+        private: std::shared_ptr<SensorBufferPoolReader> reader_;
+        private: SensorBufferView view_{};
+        private: bool valid_ = false;
+      };
+
+      /// \brief Zero-copy external sensor buffer interface implemented by
+      /// RemoteSensor (inherited by RemoteCamera, RemoteDepthCamera,
+      /// RemoteGpuRays, RemoteThermalCamera, RemoteSegmentationCamera).
+      ///
+      /// Obtain via:
+      ///   std::dynamic_pointer_cast<gz::rendering::remote::RemoteSensorBufferInterface>(sensor)
+      /// Ready for direct handoff to rosidl_buffer / ros_gz zero-copy bridges.
+      class GZ_RENDERING_REMOTE_IFACE_VISIBLE RemoteSensorBufferInterface
+      {
+        public: virtual ~RemoteSensorBufferInterface() = default;
+
+        /// \brief True if the latest frame for _plane is backed by a zero-copy
+        /// external GPU/SHM ring buffer (kind != BufferKind::InlineCpu).
+        public: virtual bool HasExternalBuffer(SensorPlane _plane) const = 0;
+
+        /// \brief Acquire a newly pinned zero-copy lease on the latest external
+        /// buffer for _plane. The returned lease holds its own slot pin and
+        /// remains valid across subsequent frames until Release()/destruction.
+        public: virtual bool LatestExternalBuffer(
+                    SensorPlane _plane,
+                    RemoteSensorBufferLease &_outLease) const = 0;
+
+        /// \brief Convenience overload returning a lease by value.
+        public: RemoteSensorBufferLease LatestExternalBuffer(
+                    SensorPlane _plane) const
+        {
+          RemoteSensorBufferLease lease;
+          this->LatestExternalBuffer(_plane, lease);
+          return lease;
+        }
+
+        /// \brief Release internal pinned external buffer slots held by this
+        /// sensor (does not invalidate external leases already handed out).
+        public: virtual void ReleaseExternalBuffers() = 0;
+      };
+
+      using RemoteSensorBufferInterfacePtr =
+          std::shared_ptr<RemoteSensorBufferInterface>;
     }  // namespace remote
     }
   }

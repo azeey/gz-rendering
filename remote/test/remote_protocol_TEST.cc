@@ -281,6 +281,89 @@ TEST(RemoteProtocolTest, SceneMetaLocalAabbRoundTrip)
 }
 
 /////////////////////////////////////////////////
+TEST(RemoteProtocolTest, ExternalBufferDescriptorRoundTripAndReset)
+{
+  SensorBatchResult res;
+  res.world_epoch = 2;
+  res.batch_seq = 55;
+  res.sim_time = 1.5;
+
+  SensorResultItem item;
+  item.sensor_id = 42;
+  item.kind = SensorKind::RgbdCamera;
+  item.width = 640;
+  item.height = 480;
+  item.output_mask = kSensorOutRgb | kSensorOutDepth;
+
+  item.rgb_buf.kind = BufferKind::IosurfaceRing;
+  item.rgb_buf.pool_id = 42;
+  item.rgb_buf.slot_index = 2;
+  item.rgb_buf.generation = 3;
+  item.rgb_buf.frame_seq = 1001;
+  item.rgb_buf.byte_offset = 16384;
+  item.rgb_buf.byte_length = 640u * 480u * 3u;
+  item.rgb_buf.width = 640;
+  item.rgb_buf.height = 480;
+  item.rgb_buf.stride_bytes = 640u * 3u;
+  item.rgb_buf.pixel_format = 4;
+  item.rgb_buf.iosurface_id = 8888;
+  item.rgb_buf.sync_timeline_val = 1001;
+
+  item.depth_buf.kind = BufferKind::PosixShmRing;
+  item.depth_buf.pool_id = 43;
+  item.depth_buf.slot_index = 1;
+  item.depth_buf.generation = 1;
+  item.depth_buf.frame_seq = 1001;
+  item.depth_buf.byte_offset = 16384 + 921600;
+  item.depth_buf.byte_length = 640u * 480u * 4u;
+  item.depth_buf.width = 640;
+  item.depth_buf.height = 480;
+  item.depth_buf.stride_bytes = 640u * 4u;
+  item.depth_buf.dma_buf_fd = 17;
+  item.depth_buf.pool_name = "/gz_sb_deadbeef_43_1";
+
+  res.results.push_back(item);
+
+  const auto bytes = Encode(res);
+  EXPECT_EQ(EncodedSize(res), bytes.size());
+  // Zero-copy batch reply for 640x480 RGB-D must be tiny (< 300 bytes vs 2.15 MB!)
+  EXPECT_LT(bytes.size(), 300u);
+
+  std::vector<uint8_t> direct(EncodedSize(res), 0u);
+  EXPECT_EQ(direct.size(), EncodeInto(res, direct.data(), direct.size()));
+  EXPECT_EQ(bytes, direct);
+
+  SensorBatchResult out;
+  ASSERT_TRUE(Decode(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(1u, out.results.size());
+  EXPECT_TRUE(out.results[0].rgb_data.empty());
+  EXPECT_TRUE(out.results[0].depth_data.empty());
+  EXPECT_EQ(BufferKind::IosurfaceRing, out.results[0].rgb_buf.kind);
+  EXPECT_EQ(8888u, out.results[0].rgb_buf.iosurface_id);
+  EXPECT_EQ(1001u, out.results[0].rgb_buf.frame_seq);
+  EXPECT_EQ(BufferKind::PosixShmRing, out.results[0].depth_buf.kind);
+  EXPECT_EQ("/gz_sb_deadbeef_43_1", out.results[0].depth_buf.pool_name);
+  EXPECT_EQ(17, out.results[0].depth_buf.dma_buf_fd);
+  EXPECT_EQ(BufferKind::InlineCpu, out.results[0].intensity_buf.kind);
+  EXPECT_EQ(BufferKind::InlineCpu, out.results[0].thermal_buf.kind);
+  EXPECT_EQ(BufferKind::InlineCpu, out.results[0].semantic_buf.kind);
+
+  // Reusing `out` to decode an inline-only result must clear prior descriptors
+  SensorBatchResult inlineRes;
+  SensorResultItem inlineItem;
+  inlineItem.sensor_id = 42;
+  inlineItem.rgb_data = {1, 2, 3};
+  inlineRes.results.push_back(inlineItem);
+  const auto inlineBytes = Encode(inlineRes);
+  ASSERT_TRUE(Decode(inlineBytes.data(), inlineBytes.size(), out));
+  ASSERT_EQ(1u, out.results.size());
+  EXPECT_EQ(BufferKind::InlineCpu, out.results[0].rgb_buf.kind);
+  EXPECT_FALSE(out.results[0].rgb_buf.IsExternal());
+  EXPECT_EQ(0u, out.results[0].rgb_buf.iosurface_id);
+  EXPECT_TRUE(out.results[0].depth_buf.pool_name.empty());
+}
+
+/////////////////////////////////////////////////
 TEST(RemoteProtocolTest, RendererSettingsRoundTripAndWireLayout)
 {
   EXPECT_EQ("gz/render/v2/demo/rpc/renderer_settings",

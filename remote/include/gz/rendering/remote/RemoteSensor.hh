@@ -17,6 +17,7 @@
 #ifndef GZ_RENDERING_REMOTE_REMOTESENSOR_HH_
 #define GZ_RENDERING_REMOTE_REMOTESENSOR_HH_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -47,9 +48,11 @@ namespace gz
   namespace rendering
   {
     inline namespace GZ_RENDERING_VERSION_NAMESPACE {
-    /// \brief Base proxy Sensor with unified Wire Protocol v2 batching hooks.
+    /// \brief Base proxy Sensor with unified Wire Protocol v2 batching hooks
+    /// and zero-copy external GPU/SHM buffer handoff (RemoteSensorBufferInterface).
     class GZ_RENDERING_REMOTE_VISIBLE RemoteSensor :
-      public BaseSensor<RemoteNode>
+      public BaseSensor<RemoteNode>,
+      public remote::RemoteSensorBufferInterface
     {
       protected: RemoteSensor();
 
@@ -60,6 +63,14 @@ namespace gz
 
       // Documentation inherited
       public: virtual void Destroy() override;
+
+      // RemoteSensorBufferInterface implementation
+      public: virtual bool HasExternalBuffer(
+                  remote::SensorPlane _plane) const override;
+      public: virtual bool LatestExternalBuffer(
+                  remote::SensorPlane _plane,
+                  remote::RemoteSensorBufferLease &_outLease) const override;
+      public: virtual void ReleaseExternalBuffers() override;
 
       /// \brief Serialize sensor specification for SceneDeltaBatch::sensors.
       public: virtual remote::SensorUpsert ToSensorUpsert() const;
@@ -105,8 +116,28 @@ namespace gz
       /// \brief Mark this sensor dirty so RemoteScene emits SensorUpsert.
       public: void MarkSensorDirty();
 
+      /// \brief Pin an external buffer plane from a cached SensorBufferPoolReader.
+      protected: bool AcquireExternalPlane(
+                     remote::SensorPlane _plane,
+                     const remote::ExternalBufferDescriptor &_desc);
+
+      /// \brief Release the sensor's internal pin for one plane.
+      protected: void ClearExternalPlane(remote::SensorPlane _plane);
+
+      /// \brief Borrow raw pointer to sensor's currently pinned plane (caller
+      /// must only use while sensor holds activeExtLeases[_plane]).
+      protected: const uint8_t *ExternalPlaneData(
+                     remote::SensorPlane _plane,
+                     remote::SensorBufferView *_outView = nullptr) const;
+
       protected: bool hasPendingBatchResult = false;
       protected: std::vector<remote::PropertyKV> extProps;
+      protected: mutable std::mutex extBufMtx;
+      protected: remote::SensorBufferPoolCache poolCache;
+      protected: std::array<remote::RemoteSensorBufferLease, 5> activeExtLeases;
+      protected: std::array<
+                     std::shared_ptr<remote::SensorBufferPoolReader>, 5>
+                     activeExtReaders;
 
       private: friend class RemoteScene;
     };
@@ -225,6 +256,7 @@ namespace gz
       public: virtual void PreRender() override;
       public: virtual void Render() override;
       public: virtual void PostRender() override;
+      public: virtual void Copy(Image &_image) const override;
       public: virtual void Destroy() override;
       public: virtual void CreateDepthTexture() override;
       public: virtual const float *DepthData() const override;
@@ -250,7 +282,12 @@ namespace gz
 
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
-      private: void SynthesizeRgbPointCloud(uint32_t _w, uint32_t _h);
+      private: void SynthesizeRgbPointCloud(
+                   uint32_t _w, uint32_t _h,
+                   const float *_depth,
+                   const uint8_t *_rgb,
+                   uint32_t _rgbStrideBytes,
+                   uint32_t _rgbChannels);
 
       private: RemoteRenderTexturePtr depthTexture;
       private: std::vector<float> depthImage;
@@ -261,6 +298,8 @@ namespace gz
       private: std::vector<float> tanYawLut;
       private: std::vector<float> tanPitchLut;
       private: bool pendingBatchHasRgb = false;
+      private: bool depthUsesExternal = false;
+      private: bool rgbUsesExternal = false;
       private: common::EventT<void(const float *, unsigned int, unsigned int,
                    unsigned int, const std::string &)> newDepthFrame;
       private: common::EventT<void(const float *, unsigned int, unsigned int,
@@ -380,6 +419,7 @@ namespace gz
 
       private: RemoteRenderTexturePtr thermalTexture;
       private: std::vector<uint16_t> thermalBuffer;
+      private: bool thermalUsesExternal = false;
       private: common::EventT<void(const uint16_t *, unsigned int, unsigned int,
                    unsigned int, const std::string &)> newThermalFrame;
 
@@ -418,6 +458,7 @@ namespace gz
 
       private: RemoteRenderTexturePtr segTexture;
       private: std::vector<uint8_t> segBuffer;
+      private: bool segUsesExternalRgb = false;
       private: common::EventT<void(const uint8_t *, unsigned int, unsigned int,
                    unsigned int, const std::string &)> newSegmentationFrame;
 

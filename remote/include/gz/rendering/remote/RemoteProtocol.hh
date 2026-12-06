@@ -321,6 +321,16 @@ namespace gz
         kSensorOutRgba        = 1u << 6,
       };
 
+      /// \brief Backing memory transport for zero-copy external sensor planes.
+      enum class BufferKind : uint8_t
+      {
+        InlineCpu     = 0,  // Inline std::vector payload in SensorResultItem
+        PosixShmRing  = 1,  // Cross-platform 4-slot POSIX/Win32 SHM ring
+        IosurfaceRing = 2,  // macOS unified GPU+CPU IOSurface 4-slot ring
+        DmaBufRing    = 3,  // Linux DMA-BUF ring contract (FD + sync timeline)
+        CudaIpcRing   = 4,  // CUDA IPC ring contract (future)
+      };
+
       enum VisualFlagBits : uint32_t
       {
         kVisualFlagVisibilityMask = 1u << 0,
@@ -819,6 +829,33 @@ namespace gz
         std::vector<SensorTriggerItem> items;
       };
 
+      /// \brief Compact descriptor for a zero-copy external sensor buffer slot
+      /// (macOS IOSurface, universal POSIX SHM, or Linux DMA-BUF contract).
+      /// When kind == BufferKind::InlineCpu, serializes as a single 0x00 byte.
+      struct ExternalBufferDescriptor
+      {
+        BufferKind kind = BufferKind::InlineCpu;
+        uint32_t pool_id = 0;
+        uint32_t slot_index = 0;
+        uint32_t generation = 0;
+        uint64_t frame_seq = 0;
+        uint64_t byte_offset = 0;
+        uint64_t byte_length = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t stride_bytes = 0;
+        uint32_t pixel_format = 0;
+        uint32_t iosurface_id = 0;
+        int32_t dma_buf_fd = -1;
+        uint64_t sync_timeline_val = 0;
+        std::string pool_name;
+
+        bool IsExternal() const
+        {
+          return kind != BufferKind::InlineCpu && byte_length > 0;
+        }
+      };
+
       struct SensorResultItem
       {
         uint64_t sensor_id = 0;
@@ -834,6 +871,13 @@ namespace gz
         std::vector<uint8_t> return_index_data;
         std::vector<uint32_t> semantic_id_data;
         std::vector<uint16_t> thermal_data;
+        // Optional per-plane external buffer descriptors (zero-copy ring).
+        // When kind != InlineCpu, the corresponding inline vector is empty.
+        ExternalBufferDescriptor rgb_buf;
+        ExternalBufferDescriptor depth_buf;
+        ExternalBufferDescriptor intensity_buf;
+        ExternalBufferDescriptor thermal_buf;
+        ExternalBufferDescriptor semantic_buf;
       };
 
       struct SensorBatchResult
@@ -2219,6 +2263,20 @@ namespace gz
         return r.Ok();
       }
 
+      /// \brief Exact encoded byte size of one ExternalBufferDescriptor.
+      /// InlineCpu encodes as 1 byte (0x00); external descriptors encode as
+      /// 73 + pool_name.size() bytes.
+      inline size_t EncodedSize(const ExternalBufferDescriptor &_d)
+      {
+        if (_d.kind == BufferKind::InlineCpu)
+          return 1u;
+        // kind(1) + pool_id(4) + slot_index(4) + generation(4) + frame_seq(8)
+        // + byte_offset(8) + byte_length(8) + width(4) + height(4)
+        // + stride_bytes(4) + pixel_format(4) + iosurface_id(4) + dma_buf_fd(4)
+        // + sync_timeline_val(8) + pool_name_len(4) = 73 bytes + name bytes
+        return 73u + _d.pool_name.size();
+      }
+
       /// \brief Compute exact wire-encoded byte size of SensorBatchResult
       /// (including the 16-byte MsgHeader), enabling zero-copy direct-to-SHM
       /// serialization via EncodeInto().
@@ -2231,14 +2289,20 @@ namespace gz
         {
           // sensor_id (8) + kind (1) + width (4) + height (4) +
           // output_mask (4) + pixel_format (4) + render_ms (4) +
-          // 6 length prefixes (6 * 4 = 24) = 53 bytes + vector payloads
+          // 6 length prefixes (6 * 4 = 24) = 53 bytes + vector payloads +
+          // 5 external buffer descriptors
           total += 53u +
                    res.rgb_data.size() +
                    res.depth_data.size() * sizeof(float) +
                    res.intensity_data.size() * sizeof(float) +
                    res.return_index_data.size() +
                    res.semantic_id_data.size() * sizeof(uint32_t) +
-                   res.thermal_data.size() * sizeof(uint16_t);
+                   res.thermal_data.size() * sizeof(uint16_t) +
+                   EncodedSize(res.rgb_buf) +
+                   EncodedSize(res.depth_buf) +
+                   EncodedSize(res.intensity_buf) +
+                   EncodedSize(res.thermal_buf) +
+                   EncodedSize(res.semantic_buf);
         }
         return total;
       }
@@ -2299,6 +2363,34 @@ namespace gz
             p += bytes;
           }
         };
+        auto putExtBuf = [&p, &putU8, &putU32, &putU64](
+                             const ExternalBufferDescriptor &_d)
+        {
+          putU8(static_cast<uint8_t>(_d.kind));
+          if (_d.kind == BufferKind::InlineCpu)
+            return;
+          putU32(_d.pool_id);
+          putU32(_d.slot_index);
+          putU32(_d.generation);
+          putU64(_d.frame_seq);
+          putU64(_d.byte_offset);
+          putU64(_d.byte_length);
+          putU32(_d.width);
+          putU32(_d.height);
+          putU32(_d.stride_bytes);
+          putU32(_d.pixel_format);
+          putU32(_d.iosurface_id);
+          uint32_t fdBits = 0;
+          std::memcpy(&fdBits, &_d.dma_buf_fd, sizeof(fdBits));
+          putU32(fdBits);
+          putU64(_d.sync_timeline_val);
+          putU32(static_cast<uint32_t>(_d.pool_name.size()));
+          if (!_d.pool_name.empty())
+          {
+            std::memcpy(p, _d.pool_name.data(), _d.pool_name.size());
+            p += _d.pool_name.size();
+          }
+        };
 
         // Envelope header
         putU32(kProtocolMagic);
@@ -2327,6 +2419,11 @@ namespace gz
           putPodVec(res.return_index_data);
           putPodVec(res.semantic_id_data);
           putPodVec(res.thermal_data);
+          putExtBuf(res.rgb_buf);
+          putExtBuf(res.depth_buf);
+          putExtBuf(res.intensity_buf);
+          putExtBuf(res.thermal_buf);
+          putExtBuf(res.semantic_buf);
         }
         return static_cast<size_t>(p - _dst);
       }
@@ -2355,6 +2452,45 @@ namespace gz
         {
           return false;
         }
+        auto readExtBuf = [&r](ExternalBufferDescriptor &_d) -> bool
+        {
+          uint8_t k = 0;
+          if (!r.ReadU8(k))
+            return false;
+          _d.kind = static_cast<BufferKind>(k);
+          if (_d.kind == BufferKind::InlineCpu)
+          {
+            _d.pool_id = 0;
+            _d.slot_index = 0;
+            _d.generation = 0;
+            _d.frame_seq = 0;
+            _d.byte_offset = 0;
+            _d.byte_length = 0;
+            _d.width = 0;
+            _d.height = 0;
+            _d.stride_bytes = 0;
+            _d.pixel_format = 0;
+            _d.iosurface_id = 0;
+            _d.dma_buf_fd = -1;
+            _d.sync_timeline_val = 0;
+            _d.pool_name.clear();
+            return true;
+          }
+          uint32_t fdBits = 0;
+          if (!r.ReadU32(_d.pool_id) || !r.ReadU32(_d.slot_index) ||
+              !r.ReadU32(_d.generation) || !r.ReadU64(_d.frame_seq) ||
+              !r.ReadU64(_d.byte_offset) || !r.ReadU64(_d.byte_length) ||
+              !r.ReadU32(_d.width) || !r.ReadU32(_d.height) ||
+              !r.ReadU32(_d.stride_bytes) || !r.ReadU32(_d.pixel_format) ||
+              !r.ReadU32(_d.iosurface_id) || !r.ReadU32(fdBits) ||
+              !r.ReadU64(_d.sync_timeline_val) || !r.ReadString(_d.pool_name))
+          {
+            return false;
+          }
+          std::memcpy(&_d.dma_buf_fd, &fdBits, sizeof(_d.dma_buf_fd));
+          return true;
+        };
+
         _m.results.resize(n);
         for (uint32_t i = 0; i < n; ++i)
         {
@@ -2368,7 +2504,12 @@ namespace gz
               !r.ReadPodVec(res.intensity_data) ||
               !r.ReadBytes(res.return_index_data) ||
               !r.ReadPodVec(res.semantic_id_data) ||
-              !r.ReadPodVec(res.thermal_data))
+              !r.ReadPodVec(res.thermal_data) ||
+              !readExtBuf(res.rgb_buf) ||
+              !readExtBuf(res.depth_buf) ||
+              !readExtBuf(res.intensity_buf) ||
+              !readExtBuf(res.thermal_buf) ||
+              !readExtBuf(res.semantic_buf))
           {
             return false;
           }

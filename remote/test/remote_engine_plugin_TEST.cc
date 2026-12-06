@@ -34,10 +34,13 @@
 #include "gz/rendering/RenderEngine.hh"
 #include "gz/rendering/RenderingIface.hh"
 #include "gz/rendering/Scene.hh"
+#include "gz/rendering/SegmentationCamera.hh"
+#include "gz/rendering/ThermalCamera.hh"
 #include "gz/rendering/WireBox.hh"
 #include "gz/rendering/remote/RemoteProtocol.hh"
 #include "gz/rendering/remote/RemoteTransport.hh"
 #include "gz/rendering/remote/RemoteViewportInterface.hh"
+#include "gz/rendering/remote/SensorBufferRing.hh"
 #include "gz/rendering/remote/ShmViewportRing.hh"
 
 using namespace gz;
@@ -961,5 +964,370 @@ TEST(RemoteEnginePluginTest, DirectShmSensorsAndOverlayHierarchySelection)
   scene.reset();
 
   rendering::unloadEngine("remote");
+  server.Close();
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteEnginePluginTest, ZeroCopyExternalSensorBufferRingEndToEnd)
+{
+  const std::string session = "ut_ext_sensor_ring";
+  const std::string endpoint = "tcp/127.0.0.1:27453";
+
+  remote::RemoteTransport server;
+  ASSERT_TRUE(server.Open(endpoint, /*_listenMode=*/true));
+
+  // Pre-allocate one SensorBufferPoolWriter per mock sensor (uses IosurfaceRing
+  // on macOS and PosixShmRing elsewhere; also verify explicit PosixShmRing).
+  remote::SensorBufferPoolWriter camPool;
+  remote::SensorBufferPoolWriter rgbdPool;
+  remote::SensorBufferPoolWriter lidarPool;
+  remote::SensorBufferPoolWriter thermalPool;
+  remote::SensorBufferPoolWriter segPool;
+
+  const uint32_t camW = 64, camH = 48;
+  const uint64_t camRgbBytes = static_cast<uint64_t>(camW) * camH * 3u;
+  const uint64_t rgbdRgbBytes = static_cast<uint64_t>(camW) * camH * 4u;  // RGBA8
+  const uint64_t rgbdDepthOff = remote::AlignSensorPlaneOffset(rgbdRgbBytes);
+  const uint64_t rgbdDepthBytes =
+      static_cast<uint64_t>(camW) * camH * sizeof(float);
+  const uint32_t lidarW = 32, lidarH = 4;
+  const uint64_t lidarPlaneBytes =
+      static_cast<uint64_t>(lidarW) * lidarH * sizeof(float);
+  const uint64_t lidarIntOff = remote::AlignSensorPlaneOffset(lidarPlaneBytes);
+  const uint64_t thermalBytes =
+      static_cast<uint64_t>(camW) * camH * sizeof(uint16_t);
+  const uint64_t segBytes = static_cast<uint64_t>(camW) * camH * 3u;
+
+  ASSERT_TRUE(camPool.Create(
+      101u, camRgbBytes,
+      remote::MakeShmSensorName(session, 101u, 1u), 1u,
+      remote::PreferredSensorBufferKind()));
+  ASSERT_TRUE(rgbdPool.Create(
+      102u, rgbdDepthOff + rgbdDepthBytes,
+      remote::MakeShmSensorName(session, 102u, 1u), 1u,
+      remote::BufferKind::PosixShmRing));
+  ASSERT_TRUE(lidarPool.Create(
+      103u, lidarIntOff + lidarPlaneBytes,
+      remote::MakeShmSensorName(session, 103u, 1u), 1u,
+      remote::PreferredSensorBufferKind()));
+  ASSERT_TRUE(thermalPool.Create(
+      104u, thermalBytes,
+      remote::MakeShmSensorName(session, 104u, 1u), 1u,
+      remote::PreferredSensorBufferKind()));
+  ASSERT_TRUE(segPool.Create(
+      105u, segBytes,
+      remote::MakeShmSensorName(session, 105u, 1u), 1u,
+      remote::PreferredSensorBufferKind()));
+
+  std::atomic<uint64_t> lastWireReplyBytes{0};
+  std::atomic<uint8_t> frameVal{10};
+
+  ASSERT_TRUE(server.DeclareQueryable(
+      remote::topics::HandshakeQuery(session),
+      [](const uint8_t *_data, size_t _len, std::vector<uint8_t> &_rep)
+      {
+        remote::HandshakeRequest req;
+        if (!remote::Decode(_data, _len, req))
+          return false;
+        remote::HandshakeReply rep;
+        rep.accepted = 1;
+        rep.authoritative_present = 0;
+        rep.client_id = 1;
+        rep.world_epoch = 1;
+        rep.supported_transports = remote::kTransportShm;
+        rep.backend_name = "mock-ext-ring-server";
+        _rep = remote::Encode(rep);
+        return true;
+      }));
+
+  ASSERT_TRUE(server.DeclareDirectQueryable(
+      remote::topics::SensorBatchQuery(session),
+      [&](const uint8_t *_data, size_t _len,
+          const remote::RemoteTransport::DirectReplySink &_reply)
+      {
+        remote::SensorBatchTrigger trig;
+        if (!remote::Decode(_data, _len, trig))
+          return;
+        const uint8_t v = frameVal.load(std::memory_order_acquire);
+
+        remote::SensorBatchResult res;
+        res.world_epoch = trig.world_epoch;
+        res.batch_seq = trig.batch_seq;
+        res.sim_time = trig.sim_time;
+
+        for (const auto &it : trig.items)
+        {
+          remote::SensorResultItem r;
+          r.sensor_id = it.sensor_id;
+          r.width = it.width;
+          r.height = it.height;
+          r.output_mask = it.output_mask;
+
+          if ((it.output_mask & remote::kSensorOutRgb) &&
+              !(it.output_mask & remote::kSensorOutDepth) &&
+              !(it.output_mask & remote::kSensorOutSemanticId))
+          {
+            // Camera -> PreferredSensorBufferKind (IosurfaceRing on macOS)
+            uint32_t slot = 0;
+            uint8_t *dst = camPool.BeginWrite(slot);
+            std::memset(dst, v, camRgbBytes);
+            const uint64_t seq = camPool.EndWrite(slot);
+            r.pixel_format = static_cast<uint32_t>(PF_R8G8B8);
+            r.rgb_buf = camPool.MakeDescriptor(
+                slot, seq, 0u, camRgbBytes, camW, camH, camW * 3u,
+                static_cast<uint32_t>(PF_R8G8B8));
+          }
+          else if ((it.output_mask & remote::kSensorOutDepth) &&
+                   (it.output_mask & remote::kSensorOutRgb))
+          {
+            // RGB-D -> PosixShmRing with RGBA8 RGB + tight FLOAT32 depth
+            uint32_t slot = 0;
+            uint8_t *dst = rgbdPool.BeginWrite(slot);
+            for (size_t i = 0; i < static_cast<size_t>(camW) * camH; ++i)
+            {
+              dst[i * 4 + 0] = v;
+              dst[i * 4 + 1] = static_cast<uint8_t>(v + 1u);
+              dst[i * 4 + 2] = static_cast<uint8_t>(v + 2u);
+              dst[i * 4 + 3] = 255u;
+            }
+            float *dPtr = reinterpret_cast<float *>(dst + rgbdDepthOff);
+            for (size_t i = 0; i < static_cast<size_t>(camW) * camH; ++i)
+              dPtr[i] = 5.5f;
+            const uint64_t seq = rgbdPool.EndWrite(slot);
+            r.rgb_buf = rgbdPool.MakeDescriptor(
+                slot, seq, 0u, rgbdRgbBytes, camW, camH, camW * 4u,
+                static_cast<uint32_t>(PF_R8G8B8A8));
+            r.depth_buf = rgbdPool.MakeDescriptor(
+                slot, seq, rgbdDepthOff, rgbdDepthBytes, camW, camH,
+                camW * sizeof(float), static_cast<uint32_t>(PF_FLOAT32_R));
+          }
+          else if (it.output_mask & remote::kSensorOutIntensity)
+          {
+            // GpuRays -> PreferredSensorBufferKind (range + intensity planes)
+            uint32_t slot = 0;
+            uint8_t *dst = lidarPool.BeginWrite(slot);
+            float *rng = reinterpret_cast<float *>(dst);
+            float *inten = reinterpret_cast<float *>(dst + lidarIntOff);
+            for (size_t i = 0; i < static_cast<size_t>(lidarW) * lidarH; ++i)
+            {
+              rng[i] = 3.25f;
+              inten[i] = 0.75f;
+            }
+            const uint64_t seq = lidarPool.EndWrite(slot);
+            r.depth_buf = lidarPool.MakeDescriptor(
+                slot, seq, 0u, lidarPlaneBytes, lidarW, lidarH,
+                lidarW * sizeof(float), static_cast<uint32_t>(PF_FLOAT32_R));
+            r.intensity_buf = lidarPool.MakeDescriptor(
+                slot, seq, lidarIntOff, lidarPlaneBytes, lidarW, lidarH,
+                lidarW * sizeof(float), static_cast<uint32_t>(PF_FLOAT32_R));
+          }
+          else if (it.output_mask & remote::kSensorOutThermal)
+          {
+            uint32_t slot = 0;
+            uint8_t *dst = thermalPool.BeginWrite(slot);
+            auto *th = reinterpret_cast<uint16_t *>(dst);
+            for (size_t i = 0; i < static_cast<size_t>(camW) * camH; ++i)
+              th[i] = 31000u;
+            const uint64_t seq = thermalPool.EndWrite(slot);
+            r.thermal_buf = thermalPool.MakeDescriptor(
+                slot, seq, 0u, thermalBytes, camW, camH,
+                camW * sizeof(uint16_t), static_cast<uint32_t>(PF_L16));
+          }
+          else if (it.output_mask & remote::kSensorOutSemanticId)
+          {
+            uint32_t slot = 0;
+            uint8_t *dst = segPool.BeginWrite(slot);
+            std::memset(dst, 42u, segBytes);
+            const uint64_t seq = segPool.EndWrite(slot);
+            r.rgb_buf = segPool.MakeDescriptor(
+                slot, seq, 0u, segBytes, camW, camH, camW * 3u,
+                static_cast<uint32_t>(PF_R8G8B8));
+          }
+          res.results.push_back(std::move(r));
+        }
+        lastWireReplyBytes.store(
+            remote::EncodedSize(res), std::memory_order_release);
+        _reply.SendSensorBatchResult(res);
+      }));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  std::map<std::string, std::string> params = {
+      {"endpoint", endpoint},
+      {"session", session},
+      {"role", "authoritative"},
+      {"connect_timeout_ms", "2000"}};
+  RenderEngine *eng = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, eng);
+  auto scene = eng->CreateScene("ext_sensor_scene");
+  ASSERT_NE(nullptr, scene);
+  auto sceneIface =
+      std::dynamic_pointer_cast<remote::RemoteSceneInterface>(scene);
+  ASSERT_NE(nullptr, sceneIface);
+
+  auto cam = scene->CreateCamera("ext_cam");
+  cam->SetImageWidth(camW);
+  cam->SetImageHeight(camH);
+  cam->SetImageFormat(PF_R8G8B8);
+  scene->RootVisual()->AddChild(cam);
+
+  auto rgbd = scene->CreateDepthCamera("ext_rgbd");
+  rgbd->SetImageWidth(camW);
+  rgbd->SetImageHeight(camH);
+  scene->RootVisual()->AddChild(rgbd);
+
+  auto lidar = scene->CreateGpuRays("ext_lidar");
+  lidar->SetRayCount(lidarW);
+  lidar->SetVerticalRayCount(lidarH);
+  scene->RootVisual()->AddChild(lidar);
+
+  auto thermal = scene->CreateThermalCamera("ext_thermal");
+  thermal->SetImageWidth(camW);
+  thermal->SetImageHeight(camH);
+  scene->RootVisual()->AddChild(thermal);
+
+  auto seg = scene->CreateSegmentationCamera("ext_seg");
+  seg->SetImageWidth(camW);
+  seg->SetImageHeight(camH);
+  seg->EnableColoredMap(true);
+  scene->RootVisual()->AddChild(seg);
+
+  bool gotDepth = false, gotPc = false, gotLidar = false;
+  bool gotThermal = false, gotSeg = false;
+  uint8_t pcR = 0, pcG = 0, pcB = 0;
+
+  auto cDepth = rgbd->ConnectNewDepthFrame(
+      [&](const float *_d, unsigned int _w, unsigned int _h, unsigned int,
+          const std::string &)
+      {
+        gotDepth = (_w == camW && _h == camH && _d[0] == 5.5f);
+      });
+  auto cPc = rgbd->ConnectNewRgbPointCloud(
+      [&](const float *_pc, unsigned int _w, unsigned int _h, unsigned int _ch,
+          const std::string &)
+      {
+        gotPc = (_w == camW && _h == camH && _ch == 4 && _pc[0] == 5.5f);
+        uint32_t rgba = 0;
+        std::memcpy(&rgba, &_pc[3], sizeof(rgba));
+        pcR = static_cast<uint8_t>((rgba >> 24) & 0xFFu);
+        pcG = static_cast<uint8_t>((rgba >> 16) & 0xFFu);
+        pcB = static_cast<uint8_t>((rgba >> 8) & 0xFFu);
+      });
+  auto cLidar = lidar->ConnectNewGpuRaysFrame(
+      [&](const float *_b, unsigned int _w, unsigned int _h, unsigned int _ch,
+          const std::string &)
+      {
+        gotLidar = (_w == lidarW && _h == lidarH && _ch == 3 &&
+                    _b[0] == 3.25f && _b[1] == 0.75f);
+      });
+  auto cThermal = thermal->ConnectNewThermalFrame(
+      [&](const uint16_t *_t, unsigned int _w, unsigned int _h, unsigned int,
+          const std::string &)
+      {
+        gotThermal = (_w == camW && _h == camH && _t[0] == 31000u);
+      });
+  auto cSeg = seg->ConnectNewSegmentationFrame(
+      [&](const uint8_t *_s, unsigned int _w, unsigned int _h, unsigned int,
+          const std::string &)
+      {
+        gotSeg = (_w == camW && _h == camH && _s[0] == 42u);
+      });
+
+  ASSERT_TRUE(sceneIface->ExecuteSensorBatch(
+      std::chrono::milliseconds(33),
+      {"ext_cam", "ext_rgbd", "ext_lidar", "ext_thermal", "ext_seg"}));
+
+  // Verify wire reply shrank from >45 KB inline down to < 1 KB of descriptors!
+  EXPECT_LT(lastWireReplyBytes.load(std::memory_order_acquire), 1024u);
+
+  // Verify RemoteSensorBufferInterface (rosidl_buffer-ready) on all 5 sensors
+  auto camBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(cam);
+  auto rgbdBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(rgbd);
+  auto lidarBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(lidar);
+  auto thermalBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(thermal);
+  auto segBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(seg);
+  ASSERT_NE(nullptr, camBuf);
+  ASSERT_NE(nullptr, rgbdBuf);
+  ASSERT_NE(nullptr, lidarBuf);
+  ASSERT_NE(nullptr, thermalBuf);
+  ASSERT_NE(nullptr, segBuf);
+
+  EXPECT_TRUE(camBuf->HasExternalBuffer(remote::SensorPlane::Rgb));
+  EXPECT_TRUE(rgbdBuf->HasExternalBuffer(remote::SensorPlane::Rgb));
+  EXPECT_TRUE(rgbdBuf->HasExternalBuffer(remote::SensorPlane::Depth));
+  EXPECT_TRUE(lidarBuf->HasExternalBuffer(remote::SensorPlane::Depth));
+  EXPECT_TRUE(lidarBuf->HasExternalBuffer(remote::SensorPlane::Intensity));
+  EXPECT_TRUE(thermalBuf->HasExternalBuffer(remote::SensorPlane::Thermal));
+  EXPECT_TRUE(segBuf->HasExternalBuffer(remote::SensorPlane::Rgb));
+
+  // Acquire an external rosidl_buffer-style lease on Frame 1 of Camera
+  auto rosLease1 = camBuf->LatestExternalBuffer(remote::SensorPlane::Rgb);
+  ASSERT_TRUE(rosLease1.Valid());
+  EXPECT_EQ(10u, rosLease1.Data()[0]);
+#ifdef __APPLE__
+  EXPECT_EQ(remote::BufferKind::IosurfaceRing, rosLease1.Kind());
+  EXPECT_NE(0u, rosLease1.IosurfaceId());
+  EXPECT_NE(nullptr, rosLease1.NativeHandle());
+#endif
+
+  // Copy() and PostRender() consume zero-copy buffers cleanly
+  Image img = cam->CreateImage();
+  cam->Copy(img);
+  EXPECT_EQ(10u, img.Data<unsigned char>()[0]);
+
+  rgbd->PostRender();
+  lidar->PostRender();
+  thermal->PostRender();
+  seg->PostRender();
+  EXPECT_TRUE(gotDepth);
+  EXPECT_TRUE(gotPc);
+  EXPECT_EQ(10u, pcR);
+  EXPECT_EQ(11u, pcG);
+  EXPECT_EQ(12u, pcB);
+  EXPECT_TRUE(gotLidar);
+  EXPECT_TRUE(gotThermal);
+  EXPECT_TRUE(gotSeg);
+
+  // Publish Frame 2 with value 99 while rosLease1 STILL pins Frame 1's slot:
+  // Frame 2 must land in a different slot and leave rosLease1 intact at 10!
+  frameVal.store(99u, std::memory_order_release);
+  ASSERT_TRUE(sceneIface->ExecuteSensorBatch(
+      std::chrono::milliseconds(66), {"ext_cam"}));
+  cam->Copy(img);
+  EXPECT_EQ(99u, img.Data<unsigned char>()[0]);
+  EXPECT_EQ(10u, rosLease1.Data()[0]);
+  EXPECT_EQ(0u, camPool.Header()->overwrite_count.load());
+  rosLease1.Release();
+
+  cDepth.reset();
+  cPc.reset();
+  cLidar.reset();
+  cThermal.reset();
+  cSeg.reset();
+  camBuf.reset();
+  rgbdBuf.reset();
+  lidarBuf.reset();
+  thermalBuf.reset();
+  segBuf.reset();
+  cam.reset();
+  rgbd.reset();
+  lidar.reset();
+  thermal.reset();
+  seg.reset();
+  sceneIface.reset();
+  eng->DestroyScene(scene);
+  scene.reset();
+
+  rendering::unloadEngine("remote");
+  camPool.Close(true);
+  rgbdPool.Close(true);
+  lidarPool.Close(true);
+  thermalPool.Close(true);
+  segPool.Close(true);
   server.Close();
 }
