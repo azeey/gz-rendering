@@ -114,6 +114,13 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
         e2.visual_id = 5002;
         e2.world_pose.px = 4.0;
         rep.entries.push_back(e2);
+        remote::SceneMetaEntry eLight;
+        eLight.entity_id = 2001;
+        eLight.visual_id = 6001;
+        eLight.name = "sun";
+        eLight.is_visual = false;
+        eLight.is_light = true;
+        rep.entries.push_back(eLight);
         _rep = remote::Encode(rep);
         return true;
       }));
@@ -298,12 +305,13 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
   EXPECT_TRUE(sceneIface->IsOverlayClient());
   EXPECT_EQ("gui/7", sceneIface->NamespacePrefix());
 
-  // 1. Sync SceneMeta mirror (including duplicate-name disambiguation)
+  // 1. Sync SceneMeta mirror (including duplicate-name disambiguation & light)
   std::vector<remote::RemoteEntityMeta> metas;
   ASSERT_TRUE(sceneIface->SyncSceneMeta(metas));
-  ASSERT_EQ(2u, metas.size());
+  ASSERT_EQ(3u, metas.size());
   EXPECT_EQ(1001u, metas[0].entity_id);
   EXPECT_EQ(1002u, metas[1].entity_id);
+  EXPECT_TRUE(metas[2].is_light);
   EXPECT_EQ(2u, scene->VisualCount());
   auto mirroredVis = scene->VisualByName("world_box");
   ASSERT_NE(nullptr, mirroredVis);
@@ -331,6 +339,29 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
   EXPECT_EQ(99u, fv.data[0]);
   EXPECT_EQ(255u, fv.data[3]);
   vpIface->ReleaseViewportFrame();
+
+  // 2b. Zero-RPC GetViewportStats() reads SHM header + mirrored scene counts
+  remote::RemoteViewportStats vpStats;
+  ASSERT_TRUE(sceneIface->GetViewportStats(vpStats));
+  EXPECT_FLOAT_EQ(60.0f, vpStats.fps);
+  EXPECT_FLOAT_EQ(1.0f, vpStats.render_ms);
+  EXPECT_EQ(16u, vpStats.width);
+  EXPECT_EQ(8u, vpStats.height);
+  EXPECT_EQ(1u, vpStats.frame_id);
+  EXPECT_EQ(1u, vpStats.generation);
+  EXPECT_EQ("shm", vpStats.transport);
+  EXPECT_EQ("overlay_client", vpStats.role);
+  EXPECT_EQ(2u, vpStats.visual_count);
+  EXPECT_EQ(1u, vpStats.light_count);
+  EXPECT_GE(vpStats.sensor_count, 1u);
+
+  // Publishing a new SHM frame updates GetViewportStats immediately with 0 RPCs
+  std::vector<uint8_t> rgb2(16u * 8u * 3u, 123u);
+  vpWriter.WriteFrameRgb8ToRgba8(rgb2.data(), 16u, 8u, 2u, 4.5f, 48.0f);
+  ASSERT_TRUE(sceneIface->GetViewportStats(vpStats));
+  EXPECT_EQ(2u, vpStats.frame_id);
+  EXPECT_FLOAT_EQ(48.0f, vpStats.fps);
+  EXPECT_FLOAT_EQ(4.5f, vpStats.render_ms);
 
   // 3. VisualAt + RayQuery via RayPick RPC (camera-pick mode vs explicit ray)
   // Also verify overlay_client background/ambient edits never emit scene_config.

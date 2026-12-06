@@ -765,6 +765,16 @@ namespace gz
           return this->base_
               ? this->Header()->frame_id.load(std::memory_order_acquire) : 0ull;
         }
+        public: float LatestRenderMs() const
+        {
+          return this->base_
+              ? this->Header()->render_ms.load(std::memory_order_acquire) : 0.0f;
+        }
+        public: float LatestFps() const
+        {
+          return this->base_
+              ? this->Header()->fps.load(std::memory_order_acquire) : 0.0f;
+        }
         public: uint32_t Width() const
         {
           return this->base_ ? this->Header()->width : 0u;

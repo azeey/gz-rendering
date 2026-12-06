@@ -97,6 +97,8 @@ namespace gz
       public: virtual bool SetRendererSettings(
                   const remote::RendererSettingsRequest &_req,
                   remote::RendererSettings &_out) override;
+      public: virtual bool GetViewportStats(
+                  remote::RemoteViewportStats &_out) const override;
 
       // Internal dirty-tracking & RPC helpers used by Remote* objects
       public: void MarkNodeCreated(uint64_t _nodeId);

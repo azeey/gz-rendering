@@ -18,6 +18,7 @@
 #define GZ_RENDERING_REMOTE_REMOTESENSOR_HH_
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -171,6 +172,10 @@ namespace gz
       public: void OnViewportFrameNotify(
                   const remote::ViewportFrameNotify &_notify);
 
+      /// \brief Populate live viewport stats directly from SHM header / cached
+      /// notify metadata without pinning a slot or issuing an RPC.
+      public: bool ReadViewportStats(remote::RemoteViewportStats &_out) const;
+
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
       private: bool EnsureShmReaderOpenLocked();
@@ -187,6 +192,11 @@ namespace gz
           remote::ShmPixelFormat::RGBA8_SRGB;
       private: uint32_t activeTransport = remote::kTransportShm;
       private: std::atomic<uint64_t> latestNotifiedFrameId{0};
+      private: float lastRenderMs = 0.0f;
+      private: float lastFps = 0.0f;
+      private: mutable uint64_t lastStatsFrameId = 0;
+      private: mutable std::chrono::steady_clock::time_point lastStatsTime{};
+      private: mutable float computedFps = 0.0f;
       private: std::shared_ptr<remote::ShmViewportReader> shmReader;
       private: std::shared_ptr<remote::ShmViewportReader> acquiredReader;
       private: FrameReadyCallback frameCallback;

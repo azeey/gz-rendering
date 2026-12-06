@@ -570,6 +570,14 @@ bool RemoteCamera::AcquireViewportFrame(
     if (this->acquiredReader && this->acquiredReader != reader)
       prev = std::move(this->acquiredReader);
     this->acquiredReader = reader;
+    if (_outFrame.render_ms > 0.0f)
+      this->lastRenderMs = _outFrame.render_ms;
+    if (_outFrame.fps > 0.0f)
+      this->lastFps = _outFrame.fps;
+    if (_outFrame.width > 0)
+      this->lastConfiguredWidth = _outFrame.width;
+    if (_outFrame.height > 0)
+      this->lastConfiguredHeight = _outFrame.height;
   }
   if (prev)
     prev->Release();
@@ -630,11 +638,124 @@ void RemoteCamera::OnViewportFrameNotify(
       this->lastConfiguredHeight = _notify.height;
       this->EnsureShmReaderOpenLocked();
     }
+    if (_notify.render_ms > 0.0f)
+      this->lastRenderMs = _notify.render_ms;
+    if (_notify.fps > 0.0f)
+      this->lastFps = _notify.fps;
     cb = this->frameCallback;
   }
   this->latestNotifiedFrameId.store(_notify.frame_id, std::memory_order_release);
   if (cb)
     cb(_notify.frame_id, _notify.generation, _notify.width, _notify.height);
+}
+
+bool RemoteCamera::ReadViewportStats(remote::RemoteViewportStats &_out) const
+{
+  std::shared_ptr<remote::ShmViewportReader> reader;
+  uint32_t cfgW = 0;
+  uint32_t cfgH = 0;
+  uint32_t gen = 0;
+  uint32_t transMask = remote::kTransportShm;
+  float cachedFps = 0.0f;
+  float cachedRenderMs = 0.0f;
+  uint64_t notifiedFid =
+      this->latestNotifiedFrameId.load(std::memory_order_acquire);
+  bool enabled = false;
+
+  {
+    std::lock_guard<std::mutex> lk(this->viewportMtx);
+    reader = this->shmReader;
+    cfgW = this->lastConfiguredWidth;
+    cfgH = this->lastConfiguredHeight;
+    gen = this->shmGeneration;
+    transMask = this->activeTransport;
+    cachedFps = this->lastFps;
+    cachedRenderMs = this->lastRenderMs;
+    enabled = this->viewportEnabled;
+  }
+
+  uint64_t fid = notifiedFid;
+  float fps = cachedFps;
+  float renderMs = cachedRenderMs;
+  uint32_t w = cfgW;
+  uint32_t h = cfgH;
+
+  if (reader && reader->IsOpen())
+  {
+    const uint64_t shmFid = reader->LatestFrameId();
+    const float shmRenderMs = reader->LatestRenderMs();
+    const float shmFps = reader->LatestFps();
+    const uint32_t shmW = reader->Width();
+    const uint32_t shmH = reader->Height();
+    const uint32_t shmGen = reader->Generation();
+    if (shmGen > 0)
+      gen = shmGen;
+    if (shmW > 0)
+      w = shmW;
+    if (shmH > 0)
+      h = shmH;
+    if (shmFid >= fid)
+    {
+      fid = shmFid;
+      if (shmFps > 0.0f)
+        fps = shmFps;
+      if (shmRenderMs > 0.0f)
+        renderMs = shmRenderMs;
+    }
+  }
+
+  if (w == 0)
+    w = this->ImageWidth();
+  if (h == 0)
+    h = this->ImageHeight();
+
+  // Compute moving-average FPS from frame_id deltas whenever renderer reports 0
+  // (or keep the estimator updated across polls).
+  {
+    std::lock_guard<std::mutex> lk(this->viewportMtx);
+    const auto now = std::chrono::steady_clock::now();
+    if (fid > 0)
+    {
+      if (this->lastStatsFrameId == 0 || fid < this->lastStatsFrameId)
+      {
+        this->lastStatsFrameId = fid;
+        this->lastStatsTime = now;
+      }
+      else if (fid > this->lastStatsFrameId)
+      {
+        const double dtSec =
+            std::chrono::duration<double>(now - this->lastStatsTime).count();
+        if (dtSec >= 0.05)
+        {
+          const float instFps =
+              static_cast<float>(fid - this->lastStatsFrameId) /
+              static_cast<float>(dtSec);
+          this->computedFps = (this->computedFps > 0.0f)
+              ? (this->computedFps * 0.7f + instFps * 0.3f)
+              : instFps;
+          this->lastStatsFrameId = fid;
+          this->lastStatsTime = now;
+        }
+      }
+    }
+    if (fps <= 0.0f && this->computedFps > 0.0f)
+      fps = this->computedFps;
+  }
+
+  _out.fps = fps;
+  _out.render_ms = renderMs;
+  _out.width = w;
+  _out.height = h;
+  _out.frame_id = fid;
+  _out.generation = gen;
+  if (transMask & remote::kTransportGpuZeroCopy)
+    _out.transport = "gpu_zerocopy";
+  else if (transMask & remote::kTransportVideo)
+    _out.transport = "video";
+  else
+    _out.transport = "shm";
+
+  return enabled || (reader && reader->IsOpen()) || fid > 0;
 }
 
 //////////////////////////////////////////////////

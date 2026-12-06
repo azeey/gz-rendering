@@ -76,6 +76,9 @@ class gz::rendering::RemoteScenePrivate
               dynamicGeoms;
   public: std::unordered_map<uint64_t, RemoteVisualPtr> mirroredByRemoteVisualId;
   public: std::unordered_map<uint64_t, RemoteVisualPtr> mirroredByEntityId;
+  public: std::atomic<uint32_t> mirroredVisualCount{0};
+  public: std::atomic<uint32_t> mirroredLightCount{0};
+  public: std::atomic<uint32_t> mirroredSensorCount{0};
 
   public: std::atomic<uint64_t> nextDynGeomId{1};
   public: std::atomic<uint64_t> deltaSeq{0};
@@ -295,6 +298,9 @@ void RemoteScene::Clear()
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->mirroredByRemoteVisualId.clear();
   this->dataPtr->mirroredByEntityId.clear();
+  this->dataPtr->mirroredVisualCount.store(0u, std::memory_order_release);
+  this->dataPtr->mirroredLightCount.store(0u, std::memory_order_release);
+  this->dataPtr->mirroredSensorCount.store(0u, std::memory_order_release);
   this->dataPtr->syncedNodes.clear();
 }
 
@@ -744,6 +750,55 @@ bool RemoteScene::SetRendererSettings(
 }
 
 //////////////////////////////////////////////////
+bool RemoteScene::GetViewportStats(remote::RemoteViewportStats &_out) const
+{
+  _out = remote::RemoteViewportStats{};
+  _out.role = this->Role();
+  _out.transport = "shm";
+
+  const uint32_t localVis = this->VisualCount();
+  const uint32_t localLights = this->LightCount();
+  const uint32_t localSensors = this->SensorCount();
+  const uint32_t mirrorVis =
+      this->dataPtr->mirroredVisualCount.load(std::memory_order_acquire);
+  const uint32_t mirrorLights =
+      this->dataPtr->mirroredLightCount.load(std::memory_order_acquire);
+  const uint32_t mirrorSensors =
+      this->dataPtr->mirroredSensorCount.load(std::memory_order_acquire);
+
+  _out.visual_count = std::max(localVis, mirrorVis);
+  _out.light_count = std::max(localLights, mirrorLights);
+  _out.sensor_count = std::max(localSensors, mirrorSensors);
+
+  RemoteCameraPtr activeCam;
+  RemoteCameraPtr fallbackCam;
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->cameraMapMtx);
+    for (const auto &[cid, wcam] : this->dataPtr->camerasById)
+    {
+      (void)cid;
+      if (auto cam = wcam.lock())
+      {
+        if (cam->IsViewportEnabled())
+        {
+          activeCam = cam;
+          break;
+        }
+        if (!fallbackCam)
+          fallbackCam = cam;
+      }
+    }
+  }
+
+  RemoteCameraPtr cam = activeCam ? activeCam : fallbackCam;
+  bool hasViewport = false;
+  if (cam)
+    hasViewport = cam->ReadViewportStats(_out);
+
+  return hasViewport || this->IsRemoteConnected();
+}
+
+//////////////////////////////////////////////////
 bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
 {
   _outMeta.clear();
@@ -763,8 +818,17 @@ bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
     return false;
 
   _outMeta.reserve(rep.entries.size());
+  uint32_t metaVisuals = 0;
+  uint32_t metaLights = 0;
+  uint32_t metaSensors = 0;
   for (const auto &e : rep.entries)
   {
+    if (e.is_visual)
+      ++metaVisuals;
+    else if (e.is_light)
+      ++metaLights;
+    else
+      ++metaSensors;
     remote::RemoteEntityMeta meta;
     meta.entity_id = e.entity_id;
     meta.visual_id = e.visual_id;
@@ -824,6 +888,12 @@ bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
     vis->SetMirroredLocalPose(meta.world_pose);
     vis->SetCachedBoundingBox(meta.aabb);
   }
+  this->dataPtr->mirroredVisualCount.store(
+      metaVisuals, std::memory_order_release);
+  this->dataPtr->mirroredLightCount.store(
+      metaLights, std::memory_order_release);
+  this->dataPtr->mirroredSensorCount.store(
+      metaSensors, std::memory_order_release);
   return true;
 }
 

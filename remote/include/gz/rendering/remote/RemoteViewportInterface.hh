@@ -63,6 +63,33 @@ namespace gz
         bool is_light = false;
       };
 
+      /// \brief Live viewport and scene statistics polled with zero Zenoh RPCs.
+      struct RemoteViewportStats
+      {
+        /// \brief Smoothed viewport FPS (from SHM header / notify, or
+        /// moving-average FPS computed from frame_id deltas if renderer reports 0).
+        float fps = 0.0f;
+        /// \brief Renderer frame time in milliseconds (from SHM header / notify).
+        float render_ms = 0.0f;
+        /// \brief Active viewport dimensions in pixels.
+        uint32_t width = 0;
+        uint32_t height = 0;
+        /// \brief Latest published viewport frame sequence number.
+        uint64_t frame_id = 0;
+        /// \brief Active SHM ring generation (increments on resize).
+        uint32_t generation = 0;
+        /// \brief Scene counts (includes mirrored SceneMeta counts in
+        /// overlay_client mode).
+        uint32_t visual_count = 0;
+        uint32_t light_count = 0;
+        uint32_t sensor_count = 0;
+        /// \brief Active frame transport ("shm", "video", "gpu_zerocopy").
+        std::string transport;
+        /// \brief Remote engine role ("overlay_client", "standalone",
+        /// "authoritative").
+        std::string role;
+      };
+
       /// \brief Abstract viewport interface implemented by RemoteCamera.
       ///
       /// Obtain via `std::dynamic_pointer_cast<gz::rendering::remote::RemoteViewportInterface>(camera)`
@@ -251,6 +278,12 @@ namespace gz
         public: virtual bool SetRendererSettings(
                     const RendererSettingsRequest &_req,
                     RendererSettings &_out) = 0;
+
+        /// \brief Poll live viewport & scene statistics with zero Zenoh RPCs.
+        /// Reads directly from the active viewport camera's SHM header / cached
+        /// notify metadata and local/mirrored scene counts.
+        public: virtual bool GetViewportStats(
+                    RemoteViewportStats &_out) const = 0;
       };
 
       using RemoteSceneInterfacePtr = std::shared_ptr<RemoteSceneInterface>;
