@@ -17,7 +17,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <mutex>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -39,6 +44,141 @@
 
 using namespace gz;
 using namespace rendering;
+
+namespace
+{
+  /// \brief Canonical grouping key so a companion "<sensor>_rgbCamera"
+  /// (e.g. SegmentationCameraSensor's RGB companion) is always assigned to the
+  /// exact same worker as its parent sensor.
+  std::string CanonicalSensorGroupName(const std::string &_name)
+  {
+    constexpr std::string_view kRgbSuffix = "_rgbCamera";
+    if (_name.size() > kRgbSuffix.size() &&
+        _name.compare(
+            _name.size() - kRgbSuffix.size(), kRgbSuffix.size(), kRgbSuffix) ==
+            0)
+    {
+      return _name.substr(0, _name.size() - kRgbSuffix.size());
+    }
+    return _name;
+  }
+
+  /// \brief Persistent reusable thread pool for parallel per-worker
+  /// CallSensorBatch() dispatch (zero per-frame thread creation overhead).
+  class SensorDispatchPool
+  {
+    public: ~SensorDispatchPool() { this->Shutdown(); }
+
+    public: void EnsureThreads(size_t _count)
+    {
+      std::lock_guard<std::mutex> lk(this->mtx_);
+      if (this->stopping_)
+        return;
+      while (this->threads_.size() < _count)
+      {
+        this->threads_.emplace_back([this]() { this->WorkerLoop(); });
+      }
+    }
+
+    public: void RunParallel(std::vector<std::function<void()>> &_tasks)
+    {
+      if (_tasks.empty())
+        return;
+      if (_tasks.size() == 1u)
+      {
+        _tasks[0]();
+        return;
+      }
+
+      const size_t bgCount = _tasks.size() - 1u;
+      this->EnsureThreads(bgCount);
+
+      size_t remaining = bgCount;
+      std::mutex doneMtx;
+      std::condition_variable doneCv;
+
+      {
+        std::lock_guard<std::mutex> lk(this->mtx_);
+        if (this->stopping_)
+        {
+          for (auto &fn : _tasks)
+            fn();
+          return;
+        }
+        for (size_t i = 1u; i < _tasks.size(); ++i)
+        {
+          auto fn = std::move(_tasks[i]);
+          this->queue_.push_back(
+              [fn = std::move(fn), &remaining, &doneMtx, &doneCv]() mutable
+              {
+                fn();
+                std::lock_guard<std::mutex> dlk(doneMtx);
+                if (--remaining == 0u)
+                  doneCv.notify_one();
+              });
+        }
+      }
+      this->cv_.notify_all();
+
+      // Run task 0 concurrently on the calling thread.
+      _tasks[0]();
+
+      // Wait until all background tasks have completed and released doneMtx.
+      std::unique_lock<std::mutex> dlk(doneMtx);
+      doneCv.wait(dlk, [&remaining]() { return remaining == 0u; });
+    }
+
+    public: void Shutdown()
+    {
+      std::vector<std::thread> toJoin;
+      {
+        std::lock_guard<std::mutex> lk(this->mtx_);
+        this->stopping_ = true;
+        toJoin.swap(this->threads_);
+      }
+      this->cv_.notify_all();
+      for (auto &t : toJoin)
+      {
+        if (t.joinable())
+          t.join();
+      }
+    }
+
+    private: void WorkerLoop()
+    {
+      for (;;)
+      {
+        std::function<void()> job;
+        {
+          std::unique_lock<std::mutex> lk(this->mtx_);
+          this->cv_.wait(lk, [this]()
+          {
+            return this->stopping_ || !this->queue_.empty();
+          });
+          if (this->stopping_ && this->queue_.empty())
+            return;
+          job = std::move(this->queue_.front());
+          this->queue_.pop_front();
+        }
+        job();
+      }
+    }
+
+    private: std::mutex mtx_;
+    private: std::condition_variable cv_;
+    private: std::deque<std::function<void()>> queue_;
+    private: std::vector<std::thread> threads_;
+    private: bool stopping_ = false;
+  };
+}  // namespace
+
+struct WorkerBatchScratch
+{
+  std::vector<std::pair<uint64_t, RemoteSensorPtr>> targets;
+  remote::SensorBatchTrigger trig;
+  remote::SensorBatchResult res;
+  bool ok = false;
+};
 
 class gz::rendering::RemoteScenePrivate
 {
@@ -86,7 +226,21 @@ class gz::rendering::RemoteScenePrivate
   public: std::atomic<uint64_t> flushCount{0};
   public: remote::SceneDeltaBatch lastFlushedBatch;
 
+  public: std::mutex pubMtx;
   public: std::shared_ptr<remote::RemoteTransport::Publisher> deltaPub;
+  public: std::unordered_map<std::string,
+              std::shared_ptr<remote::RemoteTransport::Publisher>>
+              workerDeltaPubs;
+  public: std::unordered_map<std::string, uint64_t> destDeltaSeq;
+  public: uint64_t primaryDeltaSeq = 0;
+
+  // Multi-worker sensor assignment state (protected by dirtyMtx)
+  public: size_t nextSensorWorkerIdx = 0;
+  public: std::unordered_map<uint64_t, size_t> sensorIdToWorker;
+  public: std::unordered_map<std::string, size_t> sensorGroupToWorker;
+  public: std::unordered_map<size_t, std::vector<uint64_t>>
+              pendingWorkerSensorDestroys;
+
   public: std::shared_ptr<std::atomic<bool>> aliveToken =
               std::make_shared<std::atomic<bool>>(true);
   public: uint64_t viewportSubId = 0;
@@ -102,6 +256,8 @@ class gz::rendering::RemoteScenePrivate
               reusableTargetSensors;
   public: remote::SensorBatchTrigger reusableSensorTrig;
   public: remote::SensorBatchResult reusableSensorResult;
+  public: std::vector<WorkerBatchScratch> workerScratch;
+  public: SensorDispatchPool sensorDispatchPool;
 
   // Rate limit for on-demand SyncSceneMeta refreshes inside VisualAt()
   public: std::chrono::steady_clock::time_point lastVisualAtMetaRefresh{};
@@ -117,6 +273,8 @@ RemoteScene::RemoteScene(unsigned int _id, const std::string &_name)
 //////////////////////////////////////////////////
 RemoteScene::~RemoteScene()
 {
+  if (this->dataPtr)
+    this->dataPtr->sensorDispatchPool.Shutdown();
   if (this->dataPtr && this->dataPtr->aliveToken)
     this->dataPtr->aliveToken->store(false, std::memory_order_release);
   if (this->dataPtr && this->dataPtr->viewportSubId != 0u)
@@ -128,6 +286,12 @@ RemoteScene::~RemoteScene()
       if (auto transport = eng->Transport())
         transport->UndeclareSubscriber(subId);
     }
+  }
+  if (this->dataPtr)
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->pubMtx);
+    this->dataPtr->deltaPub.reset();
+    this->dataPtr->workerDeltaPubs.clear();
   }
   this->Fini();
 }
@@ -237,9 +401,12 @@ bool RemoteScene::InitImpl()
   {
     if (transport->IsOpen())
     {
-      this->dataPtr->deltaPub = transport->DeclarePublisher(
-          remote::topics::SceneDeltaPub(eng->SessionName()),
-          /*_blockOnCongestion=*/true);
+      {
+        std::lock_guard<std::mutex> lk(this->dataPtr->pubMtx);
+        this->dataPtr->deltaPub = transport->DeclarePublisher(
+            remote::topics::SceneDeltaPub(eng->SessionName()),
+            /*_blockOnCongestion=*/true);
+      }
 
       auto alive = this->dataPtr->aliveToken;
       std::weak_ptr<RemoteScene> weakSelf = this->SharedThis();
@@ -254,6 +421,23 @@ bool RemoteScene::InitImpl()
               return;
             self->OnViewportNotify(_data, _len);
           });
+    }
+  }
+
+  // Eagerly declare blocking SceneDelta publishers on any non-primary sensor
+  // workers so the first FlushSceneDeltas() incurs zero declaration latency.
+  if (!this->IsOverlayClient())
+  {
+    const auto workers = eng->SensorWorkers();
+    const std::string deltaTopic =
+        remote::topics::SceneDeltaPub(eng->SessionName());
+    std::lock_guard<std::mutex> lk(this->dataPtr->pubMtx);
+    for (const auto &w : workers)
+    {
+      if (!w || w->is_primary || !w->transport || !w->transport->IsOpen())
+        continue;
+      if (auto pub = w->transport->DeclarePublisher(deltaTopic, true))
+        this->dataPtr->workerDeltaPubs[w->endpoint] = std::move(pub);
     }
   }
   return true;
@@ -310,11 +494,16 @@ void RemoteScene::Clear()
   this->dataPtr->mirroredLightCount.store(0u, std::memory_order_release);
   this->dataPtr->mirroredSensorCount.store(0u, std::memory_order_release);
   this->dataPtr->syncedNodes.clear();
+  this->dataPtr->sensorIdToWorker.clear();
+  this->dataPtr->sensorGroupToWorker.clear();
+  this->dataPtr->pendingWorkerSensorDestroys.clear();
+  this->dataPtr->nextSensorWorkerIdx = 0u;
 }
 
 //////////////////////////////////////////////////
 void RemoteScene::Destroy()
 {
+  this->dataPtr->sensorDispatchPool.Shutdown();
   this->dataPtr->aliveToken->store(false, std::memory_order_release);
   if (this->dataPtr->viewportSubId != 0u)
   {
@@ -330,7 +519,20 @@ void RemoteScene::Destroy()
     std::lock_guard<std::mutex> lk(this->dataPtr->cameraMapMtx);
     this->dataPtr->camerasById.clear();
   }
-  this->dataPtr->deltaPub.reset();
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->pubMtx);
+    this->dataPtr->deltaPub.reset();
+    this->dataPtr->workerDeltaPubs.clear();
+    this->dataPtr->destDeltaSeq.clear();
+    this->dataPtr->primaryDeltaSeq = 0u;
+  }
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+    this->dataPtr->sensorIdToWorker.clear();
+    this->dataPtr->sensorGroupToWorker.clear();
+    this->dataPtr->pendingWorkerSensorDestroys.clear();
+    this->dataPtr->nextSensorWorkerIdx = 0u;
+  }
   BaseScene::Destroy();
 }
 
@@ -460,10 +662,89 @@ uint64_t RemoteScene::NextDynamicGeomId()
 }
 
 //////////////////////////////////////////////////
+size_t RemoteScene::AssignSensorWorkerLocked(
+    uint64_t _sensorId,
+    const std::string &_name,
+    size_t _workerCount)
+{
+  if (_workerCount == 0u)
+    return 0u;
+
+  auto idIt = this->dataPtr->sensorIdToWorker.find(_sensorId);
+  if (idIt != this->dataPtr->sensorIdToWorker.end() &&
+      idIt->second < _workerCount)
+  {
+    return idIt->second;
+  }
+
+  const std::string group = CanonicalSensorGroupName(_name);
+  if (!group.empty())
+  {
+    auto grpIt = this->dataPtr->sensorGroupToWorker.find(group);
+    if (grpIt != this->dataPtr->sensorGroupToWorker.end() &&
+        grpIt->second < _workerCount)
+    {
+      this->dataPtr->sensorIdToWorker[_sensorId] = grpIt->second;
+      return grpIt->second;
+    }
+  }
+
+  const size_t idx = (this->dataPtr->nextSensorWorkerIdx++) % _workerCount;
+  this->dataPtr->sensorIdToWorker[_sensorId] = idx;
+  if (!group.empty())
+    this->dataPtr->sensorGroupToWorker[group] = idx;
+  return idx;
+}
+
+//////////////////////////////////////////////////
+int RemoteScene::AssignedSensorWorkerIndex(uint64_t _sensorId) const
+{
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  auto it = this->dataPtr->sensorIdToWorker.find(_sensorId);
+  if (it == this->dataPtr->sensorIdToWorker.end())
+    return -1;
+  return static_cast<int>(it->second);
+}
+
+//////////////////////////////////////////////////
+void RemoteScene::OnCameraViewportEnabledChanged(
+    uint64_t _sensorId, bool _enabled)
+{
+  if (!_enabled)
+    return;
+  std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  auto it = this->dataPtr->sensorIdToWorker.find(_sensorId);
+  if (it != this->dataPtr->sensorIdToWorker.end())
+  {
+    this->dataPtr->pendingWorkerSensorDestroys[it->second].push_back(_sensorId);
+    this->dataPtr->sensorIdToWorker.erase(it);
+  }
+  if (auto rs = std::dynamic_pointer_cast<RemoteSensor>(
+          this->SensorById(static_cast<unsigned int>(_sensorId))))
+  {
+    rs->SetAssignedWorkerIndex(
+        remote::SensorBufferPoolCache::kDefaultWorkerIndex);
+  }
+}
+
+//////////////////////////////////////////////////
 void RemoteScene::FlushSceneDeltas()
 {
   auto *eng = RemoteRenderEngine::Instance();
+  const auto workers = eng->SensorWorkers();
+  const bool multiWorker = !workers.empty() && !this->IsOverlayClient();
+  const size_t workerCount = multiWorker ? workers.size() : 0u;
+
   remote::SceneDeltaBatch batch;
+  std::vector<remote::TransformUpdate> sharedTransforms;
+  std::vector<remote::TransformUpdate> primaryOnlyTransforms;
+  std::vector<std::vector<remote::TransformUpdate>> perWorkerTransforms(
+      workerCount);
+  std::vector<remote::SensorUpsert> primaryOnlySensors;
+  std::vector<std::vector<remote::SensorUpsert>> perWorkerSensors(workerCount);
+  std::vector<uint64_t> primaryOnlyDestroySensors;
+  std::vector<std::vector<uint64_t>> perWorkerDestroySensors(workerCount);
+  bool hasPendingWorkerDestroys = false;
 
   const uint64_t rootId = this->dataPtr->rootVisual
       ? static_cast<uint64_t>(this->dataPtr->rootVisual->Id()) : 0ull;
@@ -557,8 +838,15 @@ void RemoteScene::FlushSceneDeltas()
       }
     }
 
-    // 3. Transform updates (skip nodes already emitted in batch.nodes)
-    for (uint64_t nid : this->dataPtr->dirtyTransforms)
+    // 3. Transform updates (skip nodes already emitted in batch.nodes).
+    // Sort descending because BaseScene::CreateObjectId() allocates IDs
+    // downwards from MAX_UI16, so descending order matches creation order.
+    std::vector<uint64_t> transformIds(
+        this->dataPtr->dirtyTransforms.begin(),
+        this->dataPtr->dirtyTransforms.end());
+    if (multiWorker)
+      std::sort(transformIds.begin(), transformIds.end(), std::greater<uint64_t>());
+    for (uint64_t nid : transformIds)
     {
       if (nid == rootId || this->dataPtr->dirtyCreates.count(nid) > 0)
         continue;
@@ -580,7 +868,29 @@ void RemoteScene::FlushSceneDeltas()
       tu.local_pose.qz = wirePose.Rot().Z();
       tu.local_pose.qw = wirePose.Rot().W();
       tu.local_scale = {wireScale.X(), wireScale.Y(), wireScale.Z()};
-      batch.transforms.push_back(tu);
+
+      if (multiWorker)
+      {
+        if (auto rs = std::dynamic_pointer_cast<RemoteSensor>(node))
+        {
+          if (rs->IsRemoteViewportCamera())
+          {
+            primaryOnlyTransforms.push_back(tu);
+          }
+          else
+          {
+            const size_t w = this->AssignSensorWorkerLocked(
+                nid, rs->Name(), workerCount);
+            rs->SetAssignedWorkerIndex(static_cast<uint32_t>(w));
+            perWorkerTransforms[w].push_back(tu);
+          }
+        }
+        else
+        {
+          sharedTransforms.push_back(tu);
+        }
+      }
+      batch.transforms.push_back(std::move(tu));
     }
     this->dataPtr->dirtyCreates.clear();
     this->dataPtr->dirtyTransforms.clear();
@@ -600,19 +910,42 @@ void RemoteScene::FlushSceneDeltas()
     }
     this->dataPtr->dirtyLights.clear();
 
-    // 5. Sensors
-    for (uint64_t sid : this->dataPtr->dirtySensors)
+    // 5. Sensors (sorted descending by sensor_id to match creation order for
+    // deterministic round-robin assignment; BaseScene::CreateObjectId() counts
+    // down from MAX_UI16).
+    if (!this->dataPtr->dirtySensors.empty())
     {
-      auto sensor = std::dynamic_pointer_cast<RemoteSensor>(
-          this->SensorById(static_cast<unsigned int>(sid)));
-      if (!sensor || sensor->IsMirrored())
-        continue;
-      remote::SensorUpsert su = sensor->ToSensorUpsert();
-      if (su.parent_id == rootId)
-        su.parent_id = 0;
-      batch.sensors.push_back(std::move(su));
+      std::vector<uint64_t> sortedSensors(
+          this->dataPtr->dirtySensors.begin(),
+          this->dataPtr->dirtySensors.end());
+      std::sort(sortedSensors.begin(), sortedSensors.end(), std::greater<uint64_t>());
+      for (uint64_t sid : sortedSensors)
+      {
+        auto sensor = std::dynamic_pointer_cast<RemoteSensor>(
+            this->SensorById(static_cast<unsigned int>(sid)));
+        if (!sensor || sensor->IsMirrored())
+          continue;
+        remote::SensorUpsert su = sensor->ToSensorUpsert();
+        if (su.parent_id == rootId)
+          su.parent_id = 0;
+        if (multiWorker)
+        {
+          if (sensor->IsRemoteViewportCamera())
+          {
+            primaryOnlySensors.push_back(su);
+          }
+          else
+          {
+            const size_t w = this->AssignSensorWorkerLocked(
+                sid, sensor->Name(), workerCount);
+            sensor->SetAssignedWorkerIndex(static_cast<uint32_t>(w));
+            perWorkerSensors[w].push_back(su);
+          }
+        }
+        batch.sensors.push_back(std::move(su));
+      }
+      this->dataPtr->dirtySensors.clear();
     }
-    this->dataPtr->dirtySensors.clear();
 
     // 6. Dynamic geometries
     for (uint64_t gid : this->dataPtr->dirtyDynamicGeoms)
@@ -635,9 +968,40 @@ void RemoteScene::FlushSceneDeltas()
     batch.destroy_lights.assign(
         this->dataPtr->dirtyDestroyLights.begin(),
         this->dataPtr->dirtyDestroyLights.end());
-    batch.destroy_sensors.assign(
-        this->dataPtr->dirtyDestroySensors.begin(),
-        this->dataPtr->dirtyDestroySensors.end());
+    if (multiWorker)
+    {
+      for (uint64_t sid : this->dataPtr->dirtyDestroySensors)
+      {
+        batch.destroy_sensors.push_back(sid);
+        auto it = this->dataPtr->sensorIdToWorker.find(sid);
+        if (it != this->dataPtr->sensorIdToWorker.end() &&
+            it->second < workerCount)
+        {
+          perWorkerDestroySensors[it->second].push_back(sid);
+          this->dataPtr->sensorIdToWorker.erase(it);
+        }
+        else
+        {
+          primaryOnlyDestroySensors.push_back(sid);
+        }
+      }
+      for (auto &[wIdx, sids] : this->dataPtr->pendingWorkerSensorDestroys)
+      {
+        if (wIdx < workerCount && !sids.empty())
+        {
+          perWorkerDestroySensors[wIdx].insert(
+              perWorkerDestroySensors[wIdx].end(), sids.begin(), sids.end());
+          hasPendingWorkerDestroys = true;
+        }
+      }
+      this->dataPtr->pendingWorkerSensorDestroys.clear();
+    }
+    else
+    {
+      batch.destroy_sensors.assign(
+          this->dataPtr->dirtyDestroySensors.begin(),
+          this->dataPtr->dirtyDestroySensors.end());
+    }
     batch.destroy_materials.assign(
         this->dataPtr->dirtyDestroyMaterials.begin(),
         this->dataPtr->dirtyDestroyMaterials.end());
@@ -651,7 +1015,7 @@ void RemoteScene::FlushSceneDeltas()
     this->dataPtr->dirtyDestroyMaterials.clear();
     this->dataPtr->dirtyDestroyDynamicGeoms.clear();
 
-    if (batch.Empty())
+    if (batch.Empty() && !hasPendingWorkerDestroys)
       return;
 
     batch.seq = this->dataPtr->deltaSeq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -659,22 +1023,241 @@ void RemoteScene::FlushSceneDeltas()
     this->dataPtr->flushCount.fetch_add(1, std::memory_order_relaxed);
   }
 
-  // Publish over blocking Zenoh channel if transport is connected
-  if (!this->dataPtr->deltaPub)
+  const std::string deltaTopic =
+      remote::topics::SceneDeltaPub(eng->SessionName());
+
+  auto ensurePrimaryPub =
+      [this, eng, &deltaTopic]()
+          -> std::shared_ptr<remote::RemoteTransport::Publisher>
   {
-    if (auto transport = eng->Transport())
+    std::lock_guard<std::mutex> lk(this->dataPtr->pubMtx);
+    if (!this->dataPtr->deltaPub)
     {
-      if (transport->IsOpen())
+      if (auto transport = eng->Transport())
       {
-        this->dataPtr->deltaPub = transport->DeclarePublisher(
-            remote::topics::SceneDeltaPub(eng->SessionName()), true);
+        if (transport->IsOpen())
+        {
+          this->dataPtr->deltaPub =
+              transport->DeclarePublisher(deltaTopic, true);
+        }
+      }
+    }
+    return this->dataPtr->deltaPub;
+  };
+
+  // Single-worker fast path (100% unchanged behavior)
+  if (!multiWorker)
+  {
+    if (auto pub = ensurePrimaryPub())
+    {
+      const auto encoded = remote::Encode(batch);
+      pub->Publish(encoded);
+    }
+    return;
+  }
+
+  // Multi-worker fanout: broadcast shared world/* deltas to primary + every
+  // sensor worker, while scoping each sensor's SensorUpsert / sensor transform /
+  // destroy_sensors strictly to its assigned worker (and viewport cameras to
+  // primary only).
+  int primaryWorkerIdx = -1;
+  for (size_t w = 0; w < workerCount; ++w)
+  {
+    if (workers[w] && workers[w]->is_primary)
+    {
+      primaryWorkerIdx = static_cast<int>(w);
+      break;
+    }
+  }
+
+  batch.transforms = std::move(sharedTransforms);
+  batch.sensors.clear();
+  batch.destroy_sensors.clear();
+  const size_t baseTransformCount = batch.transforms.size();
+
+  const bool hasSharedWorld =
+      batch.has_scene_config || !batch.materials.empty() ||
+      !batch.nodes.empty() || baseTransformCount > 0u ||
+      !batch.lights.empty() || !batch.dynamic_geoms.empty() ||
+      !batch.visual_flags.empty() || !batch.destroy_nodes.empty() ||
+      !batch.destroy_lights.empty() || !batch.destroy_materials.empty() ||
+      !batch.destroy_dynamic_geoms.empty();
+
+  // Cached encoded bytes for the common world-only fast path (0 sensors).
+  std::vector<uint8_t> sharedWorldEncoded;
+  bool hasSharedEncoded = false;
+  uint64_t sharedEncodedCid = 0;
+  uint64_t sharedEncodedEpoch = 0;
+  uint64_t sharedEncodedSeq = 0;
+  std::string sharedEncodedNs;
+
+  auto publishToDest =
+      [&](const std::shared_ptr<remote::RemoteTransport::Publisher> &_pub,
+          uint64_t _cid,
+          uint64_t _epoch,
+          const std::string &_ns,
+          uint64_t _seq,
+          const std::vector<remote::TransformUpdate> &_extraTransforms,
+          std::vector<remote::SensorUpsert> &_destSensors,
+          std::vector<uint64_t> &_destDestroySensors)
+  {
+    if (!_pub)
+      return;
+    const bool hasDestExtras = !_extraTransforms.empty() ||
+        !_destSensors.empty() || !_destDestroySensors.empty();
+    if (!hasSharedWorld && !hasDestExtras)
+      return;
+
+    if (!hasDestExtras)
+    {
+      if (hasSharedEncoded &&
+          _cid == sharedEncodedCid &&
+          _epoch == sharedEncodedEpoch &&
+          _seq == sharedEncodedSeq &&
+          _ns == sharedEncodedNs)
+      {
+        _pub->Publish(sharedWorldEncoded);
+        return;
+      }
+      batch.client_id = _cid;
+      batch.world_epoch = _epoch;
+      batch.namespace_prefix = _ns;
+      batch.seq = _seq;
+      if (!hasSharedEncoded)
+      {
+        sharedWorldEncoded = remote::Encode(batch);
+        hasSharedEncoded = true;
+        sharedEncodedCid = _cid;
+        sharedEncodedEpoch = _epoch;
+        sharedEncodedSeq = _seq;
+        sharedEncodedNs = _ns;
+        _pub->Publish(sharedWorldEncoded);
+      }
+      else
+      {
+        const auto encoded = remote::Encode(batch);
+        _pub->Publish(encoded);
+      }
+      return;
+    }
+
+    batch.client_id = _cid;
+    batch.world_epoch = _epoch;
+    batch.namespace_prefix = _ns;
+    batch.seq = _seq;
+    if (!_extraTransforms.empty())
+    {
+      batch.transforms.insert(
+          batch.transforms.end(),
+          _extraTransforms.begin(), _extraTransforms.end());
+    }
+    batch.sensors.swap(_destSensors);
+    batch.destroy_sensors.swap(_destDestroySensors);
+
+    const auto encoded = remote::Encode(batch);
+    _pub->Publish(encoded);
+
+    batch.sensors.swap(_destSensors);
+    batch.destroy_sensors.swap(_destDestroySensors);
+    batch.transforms.resize(baseTransformCount);
+  };
+
+  auto nextPrimarySeq = [this]() -> uint64_t
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->pubMtx);
+    return ++this->dataPtr->primaryDeltaSeq;
+  };
+
+  auto ensureWorkerPubAndSeq =
+      [this, &deltaTopic](
+          const std::shared_ptr<remote::SensorWorkerConnection> &_w,
+          bool _willPublish,
+          uint64_t &_outSeq)
+          -> std::shared_ptr<remote::RemoteTransport::Publisher>
+  {
+    if (!_w || !_w->transport || !_w->transport->IsOpen() || !_willPublish)
+      return nullptr;
+    std::lock_guard<std::mutex> lk(this->dataPtr->pubMtx);
+    auto &pub = this->dataPtr->workerDeltaPubs[_w->endpoint];
+    if (!pub)
+      pub = _w->transport->DeclarePublisher(deltaTopic, true);
+    if (!pub)
+      return nullptr;
+    _outSeq = ++this->dataPtr->destDeltaSeq[_w->endpoint];
+    return pub;
+  };
+
+  // 1. Primary endpoint (GUI renderer in hybrid mode, or worker[primaryWorkerIdx]
+  //    in headless mode where primary is part of sensor_endpoints).
+  {
+    std::vector<remote::TransformUpdate> pTransforms =
+        std::move(primaryOnlyTransforms);
+    std::vector<remote::SensorUpsert> pSensors = std::move(primaryOnlySensors);
+    std::vector<uint64_t> pDestroys = std::move(primaryOnlyDestroySensors);
+
+    if (primaryWorkerIdx >= 0)
+    {
+      const size_t pw = static_cast<size_t>(primaryWorkerIdx);
+      pTransforms.insert(
+          pTransforms.end(),
+          perWorkerTransforms[pw].begin(), perWorkerTransforms[pw].end());
+      pSensors.insert(
+          pSensors.end(),
+          std::make_move_iterator(perWorkerSensors[pw].begin()),
+          std::make_move_iterator(perWorkerSensors[pw].end()));
+      pDestroys.insert(
+          pDestroys.end(),
+          perWorkerDestroySensors[pw].begin(),
+          perWorkerDestroySensors[pw].end());
+    }
+
+    const bool willPubPrimary = hasSharedWorld || !pTransforms.empty() ||
+        !pSensors.empty() || !pDestroys.empty();
+    if (willPubPrimary)
+    {
+      if (auto pub = ensurePrimaryPub())
+      {
+        publishToDest(
+            pub,
+            eng->ClientId(),
+            eng->WorldEpoch(),
+            eng->NamespacePrefix(),
+            nextPrimarySeq(),
+            pTransforms,
+            pSensors,
+            pDestroys);
       }
     }
   }
-  if (this->dataPtr->deltaPub)
+
+  // 2. Non-primary sensor workers
+  for (size_t w = 0; w < workerCount; ++w)
   {
-    const auto encoded = remote::Encode(batch);
-    this->dataPtr->deltaPub->Publish(encoded);
+    if (static_cast<int>(w) == primaryWorkerIdx)
+      continue;
+    const auto &worker = workers[w];
+    if (!worker)
+      continue;
+    const bool willPubWorker = hasSharedWorld ||
+        !perWorkerTransforms[w].empty() ||
+        !perWorkerSensors[w].empty() ||
+        !perWorkerDestroySensors[w].empty();
+    if (!willPubWorker)
+      continue;
+
+    uint64_t wSeq = 0;
+    auto pub = ensureWorkerPubAndSeq(worker, true, wSeq);
+    if (!pub)
+      continue;
+    publishToDest(
+        pub,
+        worker->client_id.load(std::memory_order_acquire),
+        worker->world_epoch.load(std::memory_order_acquire),
+        "world",
+        wSeq,
+        perWorkerTransforms[w],
+        perWorkerSensors[w],
+        perWorkerDestroySensors[w]);
   }
 }
 
@@ -1132,9 +1715,8 @@ bool RemoteScene::ExecuteSensorBatch(
   this->FlushSceneDeltas();
 
   auto *eng = RemoteRenderEngine::Instance();
-  auto transport = eng->Transport();
-  if (!transport || !transport->IsOpen())
-    return false;
+  const auto workers = eng->SensorWorkers();
+  const bool multiWorker = !workers.empty() && !this->IsOverlayClient();
 
   std::lock_guard<std::mutex> batchLk(this->dataPtr->sensorBatchMtx);
   auto &targets = this->dataPtr->reusableTargetSensors;
@@ -1176,36 +1758,163 @@ bool RemoteScene::ExecuteSensorBatch(
   if (targets.empty())
     return true;
 
-  auto &trig = this->dataPtr->reusableSensorTrig;
-  trig.client_id = eng->ClientId();
-  trig.world_epoch = eng->WorldEpoch();
-  trig.batch_seq =
+  const uint64_t batchSeq =
       this->dataPtr->sensorBatchSeq.fetch_add(1, std::memory_order_relaxed) + 1;
-  trig.sim_time = std::chrono::duration<double>(_simTime).count();
-  trig.items.clear();
-  trig.items.reserve(targets.size());
-  for (const auto &[sid, rs] : targets)
-  {
-    (void)sid;
-    trig.items.push_back(rs->ToTriggerItem());
-  }
+  const double simTimeSec = std::chrono::duration<double>(_simTime).count();
+  const std::string session = eng->SessionName();
 
-  auto &res = this->dataPtr->reusableSensorResult;
-  if (!transport->CallSensorBatch(eng->SessionName(), trig, res, 10000))
-    return false;
-
-  for (auto &item : res.results)
+  // Single-worker fast path (100% unchanged behavior)
+  if (!multiWorker)
   {
+    auto transport = eng->Transport();
+    if (!transport || !transport->IsOpen())
+      return false;
+
+    auto &trig = this->dataPtr->reusableSensorTrig;
+    trig.client_id = eng->ClientId();
+    trig.world_epoch = eng->WorldEpoch();
+    trig.batch_seq = batchSeq;
+    trig.sim_time = simTimeSec;
+    trig.items.clear();
+    trig.items.reserve(targets.size());
     for (const auto &[sid, rs] : targets)
     {
-      if (sid == item.sensor_id && rs)
+      (void)sid;
+      trig.items.push_back(rs->ToTriggerItem());
+    }
+
+    auto &res = this->dataPtr->reusableSensorResult;
+    if (!transport->CallSensorBatch(session, trig, res, 10000))
+      return false;
+
+    for (auto &item : res.results)
+    {
+      for (const auto &[sid, rs] : targets)
       {
-        rs->ApplyBatchResultMutable(item);
-        break;
+        if (sid == item.sensor_id && rs)
+        {
+          rs->ApplyBatchResultMutable(item);
+          break;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Multi-worker parallel sensor batch execution:
+  // Partition due sensors by assigned worker, dispatch CallSensorBatch in
+  // parallel across the persistent thread pool (direct on calling thread if
+  // only 1 worker has due sensors), then apply results on calling thread.
+  const size_t workerCount = workers.size();
+  if (this->dataPtr->workerScratch.size() < workerCount)
+    this->dataPtr->workerScratch.resize(workerCount);
+  for (size_t w = 0; w < workerCount; ++w)
+    this->dataPtr->workerScratch[w].targets.clear();
+
+  {
+    std::lock_guard<std::mutex> dlk(this->dataPtr->dirtyMtx);
+    for (const auto &[sid, rs] : targets)
+    {
+      const size_t w =
+          this->AssignSensorWorkerLocked(sid, rs->Name(), workerCount);
+      rs->SetAssignedWorkerIndex(static_cast<uint32_t>(w));
+      this->dataPtr->workerScratch[w].targets.emplace_back(sid, rs);
+    }
+  }
+
+  std::vector<size_t> activeWorkers;
+  activeWorkers.reserve(workerCount);
+  bool anyDisconnected = false;
+  for (size_t w = 0; w < workerCount; ++w)
+  {
+    if (!this->dataPtr->workerScratch[w].targets.empty())
+    {
+      activeWorkers.push_back(w);
+      if (workers[w] && !workers[w]->connected.load(std::memory_order_acquire))
+        anyDisconnected = true;
+    }
+  }
+  if (activeWorkers.empty())
+    return true;
+
+  if (anyDisconnected)
+    eng->EnsureSensorWorkersConnected(500);
+
+  // Build SensorBatchTrigger for each active worker on the calling thread
+  // before dispatching so ToTriggerItem()/WorldPose() never races.
+  for (size_t w : activeWorkers)
+  {
+    auto &scratch = this->dataPtr->workerScratch[w];
+    const auto &worker = workers[w];
+    scratch.ok = false;
+    scratch.trig.client_id = (worker && !worker->is_primary)
+        ? worker->client_id.load(std::memory_order_acquire)
+        : eng->ClientId();
+    scratch.trig.world_epoch = (worker && !worker->is_primary)
+        ? worker->world_epoch.load(std::memory_order_acquire)
+        : eng->WorldEpoch();
+    scratch.trig.batch_seq = batchSeq;
+    scratch.trig.sim_time = simTimeSec;
+    scratch.trig.items.clear();
+    scratch.trig.items.reserve(scratch.targets.size());
+    for (const auto &[sid, rs] : scratch.targets)
+    {
+      (void)sid;
+      scratch.trig.items.push_back(rs->ToTriggerItem());
+    }
+  }
+
+  auto runWorkerCall = [this, &workers, &session](size_t _w)
+  {
+    auto &scratch = this->dataPtr->workerScratch[_w];
+    const auto &worker = workers[_w];
+    auto transport = worker ? worker->transport : nullptr;
+    if (!transport || !transport->IsOpen())
+    {
+      scratch.ok = false;
+      return;
+    }
+    scratch.ok = transport->CallSensorBatch(
+        session, scratch.trig, scratch.res, 10000);
+  };
+
+  if (activeWorkers.size() == 1u)
+  {
+    runWorkerCall(activeWorkers[0]);
+  }
+  else
+  {
+    std::vector<std::function<void()>> tasks;
+    tasks.reserve(activeWorkers.size());
+    for (size_t w : activeWorkers)
+    {
+      tasks.emplace_back([runWorkerCall, w]() { runWorkerCall(w); });
+    }
+    this->dataPtr->sensorDispatchPool.RunParallel(tasks);
+  }
+
+  bool allOk = true;
+  for (size_t w : activeWorkers)
+  {
+    auto &scratch = this->dataPtr->workerScratch[w];
+    if (!scratch.ok)
+    {
+      allOk = false;
+      continue;
+    }
+    for (auto &item : scratch.res.results)
+    {
+      for (const auto &[sid, rs] : scratch.targets)
+      {
+        if (sid == item.sensor_id && rs)
+        {
+          rs->ApplyBatchResultMutable(item);
+          break;
+        }
       }
     }
   }
-  return true;
+  return allOk;
 }
 
 bool RemoteScene::ExecuteSingleSensor(RemoteSensor *_sensor)
@@ -1215,14 +1924,47 @@ bool RemoteScene::ExecuteSingleSensor(RemoteSensor *_sensor)
   this->FlushSceneDeltas();
 
   auto *eng = RemoteRenderEngine::Instance();
-  auto transport = eng->Transport();
+  std::shared_ptr<remote::RemoteTransport> transport;
+  uint64_t clientId = eng->ClientId();
+  uint64_t worldEpoch = eng->WorldEpoch();
+
+  const auto workers = eng->SensorWorkers();
+  if (!workers.empty() && !this->IsOverlayClient() &&
+      !_sensor->IsRemoteViewportCamera())
+  {
+    size_t wIdx = 0u;
+    {
+      std::lock_guard<std::mutex> dlk(this->dataPtr->dirtyMtx);
+      wIdx = this->AssignSensorWorkerLocked(
+          static_cast<uint64_t>(_sensor->Id()), _sensor->Name(),
+          workers.size());
+    }
+    _sensor->SetAssignedWorkerIndex(static_cast<uint32_t>(wIdx));
+    const auto &worker = workers[wIdx];
+    if (worker)
+    {
+      if (!worker->connected.load(std::memory_order_acquire))
+        eng->EnsureSensorWorkersConnected(500);
+      transport = worker->transport;
+      if (!worker->is_primary)
+      {
+        clientId = worker->client_id.load(std::memory_order_acquire);
+        worldEpoch = worker->world_epoch.load(std::memory_order_acquire);
+      }
+    }
+  }
+  else
+  {
+    transport = eng->Transport();
+  }
+
   if (!transport || !transport->IsOpen())
     return false;
 
   std::lock_guard<std::mutex> batchLk(this->dataPtr->sensorBatchMtx);
   auto &trig = this->dataPtr->reusableSensorTrig;
-  trig.client_id = eng->ClientId();
-  trig.world_epoch = eng->WorldEpoch();
+  trig.client_id = clientId;
+  trig.world_epoch = worldEpoch;
   trig.batch_seq =
       this->dataPtr->sensorBatchSeq.fetch_add(1, std::memory_order_relaxed) + 1;
   trig.sim_time = std::chrono::duration<double>(this->Time()).count();

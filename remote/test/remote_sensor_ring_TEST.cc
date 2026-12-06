@@ -268,3 +268,105 @@ TEST(SensorBufferRingTest, MacOsIosurfaceRingCrossProcessLookupAndPin)
   writer.Close(true);
 }
 #endif
+
+/////////////////////////////////////////////////
+TEST(SensorBufferRingTest, DisjointCacheAcrossWorkersWithSamePoolId)
+{
+  const uint64_t planeBytes = 32u * 24u * 3u;
+
+  // Simulate 3 separate worker processes that ALL independently allocate
+  // pool_id = 1, generation = 1.
+  SensorBufferPoolWriter w0, w1, w2;
+  ASSERT_TRUE(w0.Create(
+      1u, planeBytes, MakeShmSensorName("ut_mw_cache_w0", 1u, 1u), 1u,
+      BufferKind::PosixShmRing));
+  ASSERT_TRUE(w1.Create(
+      1u, planeBytes, MakeShmSensorName("ut_mw_cache_w1", 1u, 1u), 1u,
+      PreferredSensorBufferKind()));
+  ASSERT_TRUE(w2.Create(
+      1u, planeBytes, MakeShmSensorName("ut_mw_cache_w2", 1u, 1u), 1u,
+      BufferKind::PosixShmRing));
+
+  auto writeTag = [](SensorBufferPoolWriter &_w, uint8_t _tag)
+  {
+    uint32_t slot = 0;
+    uint8_t *dst = _w.BeginWrite(slot);
+    EXPECT_NE(nullptr, dst);
+    std::memset(dst, _tag, planeBytes);
+    const uint64_t seq = _w.EndWrite(slot);
+    return _w.MakeDescriptor(
+        slot, seq, 0u, planeBytes, 32u, 24u, 32u * 3u,
+        static_cast<uint32_t>(PF_R8G8B8));
+  };
+
+  const auto d0 = writeTag(w0, 0x11u);
+  const auto d1 = writeTag(w1, 0x22u);
+  const auto d2 = writeTag(w2, 0x33u);
+
+  // 1. Worker-indexed cache: all 3 pools coexist cleanly with zero eviction.
+  SensorBufferPoolCache cache;
+  auto r0 = cache.GetOrOpen(d0, /*_workerIndex=*/0u);
+  auto r1 = cache.GetOrOpen(d1, /*_workerIndex=*/1u);
+  auto r2 = cache.GetOrOpen(d2, /*_workerIndex=*/2u);
+  ASSERT_NE(nullptr, r0);
+  ASSERT_NE(nullptr, r1);
+  ASSERT_NE(nullptr, r2);
+  EXPECT_NE(r0.get(), r1.get());
+  EXPECT_NE(r1.get(), r2.get());
+  EXPECT_NE(r0.get(), r2.get());
+  EXPECT_EQ(3u, cache.Size());
+
+  // Re-querying returns exact same cached readers (zero re-open thrashing).
+  EXPECT_EQ(r0.get(), cache.GetOrOpen(d0, 0u).get());
+  EXPECT_EQ(r1.get(), cache.GetOrOpen(d1, 1u).get());
+  EXPECT_EQ(r2.get(), cache.GetOrOpen(d2, 2u).get());
+
+  SensorBufferView v0, v1, v2;
+  ASSERT_TRUE(r0->AcquireSlot(d0, v0));
+  ASSERT_TRUE(r1->AcquireSlot(d1, v1));
+  ASSERT_TRUE(r2->AcquireSlot(d2, v2));
+  EXPECT_EQ(0x11u, v0.data[0]);
+  EXPECT_EQ(0x22u, v1.data[0]);
+  EXPECT_EQ(0x33u, v2.data[0]);
+
+  // Hold an active lease on worker 1 gen 1 while worker 1 resizes to gen 2.
+  RemoteSensorBufferLease leaseW1Gen1(r1, v1);
+  r0->ReleaseSlot(v0.slot_index);
+  r2->ReleaseSlot(v2.slot_index);
+
+  SensorBufferPoolWriter w1Gen2;
+  ASSERT_TRUE(w1Gen2.Create(
+      1u, planeBytes * 2u, MakeShmSensorName("ut_mw_cache_w1", 1u, 2u), 2u,
+      PreferredSensorBufferKind()));
+  const auto d1Gen2 = writeTag(w1Gen2, 0x44u);
+  auto r1Gen2 = cache.GetOrOpen(d1Gen2, /*_workerIndex=*/1u);
+  ASSERT_NE(nullptr, r1Gen2);
+  EXPECT_NE(r1.get(), r1Gen2.get());
+  // Worker 1's old gen-1 entry is evicted, while worker 0 & 2 remain cached.
+  EXPECT_EQ(3u, cache.Size());
+  EXPECT_EQ(r0.get(), cache.GetOrOpen(d0, 0u).get());
+  EXPECT_EQ(r2.get(), cache.GetOrOpen(d2, 2u).get());
+  // Existing lease on worker 1 gen 1 stays safely readable!
+  EXPECT_EQ(0x22u, leaseW1Gen1.Data()[0]);
+  leaseW1Gen1.Release();
+
+  // 2. Default 1-arg cache (unindexed) also keeps all 3 distinct pools intact.
+  SensorBufferPoolCache unindexedCache;
+  auto u0 = unindexedCache.GetOrOpen(d0);
+  auto u1 = unindexedCache.GetOrOpen(d1);
+  auto u2 = unindexedCache.GetOrOpen(d2);
+  ASSERT_NE(nullptr, u0);
+  ASSERT_NE(nullptr, u1);
+  ASSERT_NE(nullptr, u2);
+  EXPECT_EQ(3u, unindexedCache.Size());
+  EXPECT_EQ(u0.get(), unindexedCache.GetOrOpen(d0).get());
+  EXPECT_EQ(u1.get(), unindexedCache.GetOrOpen(d1).get());
+  EXPECT_EQ(u2.get(), unindexedCache.GetOrOpen(d2).get());
+
+  unindexedCache.Clear();
+  cache.Clear();
+  w1Gen2.Close(true);
+  w2.Close(true);
+  w1.Close(true);
+  w0.Close(true);
+}

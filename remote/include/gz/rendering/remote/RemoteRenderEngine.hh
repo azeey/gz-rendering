@@ -17,10 +17,12 @@
 #ifndef GZ_RENDERING_REMOTE_REMOTERENDERENGINE_HH_
 #define GZ_RENDERING_REMOTE_REMOTERENDERENGINE_HH_
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gz/common/SingletonT.hh>
 
@@ -39,6 +41,20 @@ namespace gz
     namespace remote
     {
       class RemoteTransport;
+
+      /// \brief Dedicated or shared-primary Zenoh connection for a remote
+      /// sensor worker process in multi-worker sensor sharding mode.
+      struct SensorWorkerConnection
+      {
+        size_t worker_index = 0;
+        std::string endpoint;
+        bool is_primary = false;
+        std::shared_ptr<RemoteTransport> transport;
+        std::atomic<bool> connected{false};
+        std::atomic<uint64_t> client_id{1};
+        std::atomic<uint64_t> world_epoch{1};
+        std::atomic<uint64_t> capabilities_mask{0};
+      };
     }
 
     class RemoteRenderEnginePrivate;
@@ -93,6 +109,24 @@ namespace gz
       /// offline mode).
       public: std::shared_ptr<remote::RemoteTransport> Transport() const;
 
+      /// \brief Configured comma-separated sensor worker endpoints (empty when
+      /// running in single-worker mode or OverlayClient mode).
+      public: std::vector<std::string> SensorEndpoints() const;
+
+      /// \brief True when multi-worker sensor sharding is active (one or more
+      /// sensor worker connections configured for a non-overlay client).
+      public: bool HasSensorWorkers() const;
+
+      /// \brief Number of active sensor workers (0 in single-worker mode).
+      public: size_t SensorWorkerCount() const;
+
+      /// \brief Snapshot of configured sensor worker connections.
+      public: std::vector<std::shared_ptr<remote::SensorWorkerConnection>>
+                  SensorWorkers() const;
+
+      /// \brief Ensure all configured sensor workers have completed Handshake.
+      public: bool EnsureSensorWorkersConnected(uint64_t _timeoutMs = 500);
+
       protected: virtual bool LoadImpl(
                      const std::map<std::string, std::string> &_params) override;
       protected: virtual bool InitImpl() override;
@@ -100,6 +134,8 @@ namespace gz
                      unsigned int _id, const std::string &_name) override;
       protected: virtual SceneStorePtr Scenes() const override;
 
+      private: void InitSensorWorkers();
+      private: void CloseSensorWorkers();
       private: bool SpawnRendererProcess();
       private: void StopRendererProcess();
 

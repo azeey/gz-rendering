@@ -1166,18 +1166,80 @@ namespace gz
       };
 
       /// \brief Thread-safe cache of open SensorBufferPoolReaders indexed by
-      /// pool_id (re-opens automatically if generation/handle changes while
-      /// existing shared_ptr leases keep prior mappings safely alive).
+      /// (worker_index, kind, pool_id, generation, iosurface_id / pool_name) so
+      /// pools from distinct remote sensor worker processes never collide even
+      /// when multiple workers independently allocate pool_id = 1. Re-opens
+      /// automatically if generation/handle changes while existing shared_ptr
+      /// leases keep prior mappings safely alive.
       class SensorBufferPoolCache
       {
+        public: static constexpr uint32_t kDefaultWorkerIndex = 0xFFFFFFFFu;
+
+        private: struct PoolKey
+        {
+          uint32_t worker_index = kDefaultWorkerIndex;
+          uint8_t kind = 0;
+          uint32_t pool_id = 0;
+          uint32_t generation = 0;
+          uint32_t iosurface_id = 0;
+          std::string pool_name;
+
+          bool operator==(const PoolKey &_o) const
+          {
+            return worker_index == _o.worker_index &&
+                   kind == _o.kind &&
+                   pool_id == _o.pool_id &&
+                   generation == _o.generation &&
+                   iosurface_id == _o.iosurface_id &&
+                   pool_name == _o.pool_name;
+          }
+        };
+
+        private: struct PoolKeyHash
+        {
+          size_t operator()(const PoolKey &_k) const noexcept
+          {
+            size_t h = std::hash<uint32_t>{}(_k.worker_index);
+            auto mix = [&h](size_t _v) noexcept
+            {
+              h ^= _v + static_cast<size_t>(0x9e3779b97f4a7c15ull) +
+                   (h << 6) + (h >> 2);
+            };
+            mix(std::hash<uint8_t>{}(_k.kind));
+            mix(std::hash<uint32_t>{}(_k.pool_id));
+            mix(std::hash<uint32_t>{}(_k.generation));
+            mix(std::hash<uint32_t>{}(_k.iosurface_id));
+            mix(std::hash<std::string>{}(_k.pool_name));
+            return h;
+          }
+        };
+
+        private: static PoolKey MakeKey(
+            const ExternalBufferDescriptor &_desc,
+            uint32_t _workerIndex)
+        {
+          PoolKey k;
+          k.worker_index = _workerIndex;
+          k.kind = static_cast<uint8_t>(_desc.kind);
+          k.pool_id = _desc.pool_id;
+          k.generation = _desc.generation;
+          if (_desc.kind == BufferKind::IosurfaceRing)
+            k.iosurface_id = _desc.iosurface_id;
+          else if (_desc.kind == BufferKind::PosixShmRing)
+            k.pool_name = detail::NormalizeSensorShmName(_desc.pool_name);
+          return k;
+        }
+
         public: std::shared_ptr<SensorBufferPoolReader> GetOrOpen(
-            const ExternalBufferDescriptor &_desc)
+            const ExternalBufferDescriptor &_desc,
+            uint32_t _workerIndex = kDefaultWorkerIndex)
         {
           if (!_desc.IsExternal())
             return nullptr;
+          const PoolKey key = MakeKey(_desc, _workerIndex);
           {
             std::lock_guard<std::mutex> lk(this->mtx_);
-            auto it = this->pools_.find(_desc.pool_id);
+            auto it = this->pools_.find(key);
             if (it != this->pools_.end() && it->second &&
                 it->second->Matches(_desc))
             {
@@ -1188,8 +1250,50 @@ namespace gz
           if (!reader->Open(_desc))
             return nullptr;
           std::lock_guard<std::mutex> lk(this->mtx_);
-          this->pools_[_desc.pool_id] = reader;
+          if (_workerIndex != kDefaultWorkerIndex)
+          {
+            for (auto it = this->pools_.begin(); it != this->pools_.end(); )
+            {
+              if (it->first.worker_index == _workerIndex &&
+                  it->first.pool_id == _desc.pool_id &&
+                  !(it->first == key))
+              {
+                it = this->pools_.erase(it);
+              }
+              else
+              {
+                ++it;
+              }
+            }
+          }
+          else if (this->pools_.size() >= 128u)
+          {
+            for (auto it = this->pools_.begin(); it != this->pools_.end(); )
+            {
+              if (it->first.worker_index == kDefaultWorkerIndex &&
+                  it->first.pool_id == _desc.pool_id &&
+                  it->first.generation < _desc.generation &&
+                  it->second.use_count() == 1)
+              {
+                it = this->pools_.erase(it);
+              }
+              else
+              {
+                ++it;
+              }
+            }
+          }
+          auto [it, inserted] = this->pools_.emplace(key, reader);
+          if (!inserted && it->second && it->second->Matches(_desc))
+            return it->second;
+          it->second = reader;
           return reader;
+        }
+
+        public: size_t Size() const
+        {
+          std::lock_guard<std::mutex> lk(this->mtx_);
+          return this->pools_.size();
         }
 
         public: void Clear()
@@ -1198,9 +1302,10 @@ namespace gz
           this->pools_.clear();
         }
 
-        private: std::mutex mtx_;
-        private: std::unordered_map<uint32_t,
-                     std::shared_ptr<SensorBufferPoolReader>> pools_;
+        private: mutable std::mutex mtx_;
+        private: std::unordered_map<PoolKey,
+                     std::shared_ptr<SensorBufferPoolReader>,
+                     PoolKeyHash> pools_;
       };
     }  // namespace remote
     }

@@ -278,7 +278,9 @@ bool RemoteSensor::AcquireExternalPlane(
     return false;
   }
 
-  auto reader = this->poolCache.GetOrOpen(_desc);
+  const uint32_t workerIdx =
+      this->assignedWorkerIndex.load(std::memory_order_acquire);
+  auto reader = this->poolCache.GetOrOpen(_desc, workerIdx);
   if (!reader)
   {
     this->ClearExternalPlane(_plane);
@@ -721,6 +723,8 @@ void RemoteCamera::SetViewportEnabled(bool _enabled)
     this->viewportEnabled = _enabled;
     this->viewportResizeDirty = _enabled;
   }
+  if (this->scene)
+    this->scene->OnCameraViewportEnabledChanged(static_cast<uint64_t>(this->id), _enabled);
   this->MarkSensorDirty();
 }
 

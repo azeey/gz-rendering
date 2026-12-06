@@ -120,6 +120,9 @@ namespace gz
 
       public: uint64_t NextDynamicGeomId();
       public: bool ExecuteSingleSensor(RemoteSensor *_sensor);
+      public: int AssignedSensorWorkerIndex(uint64_t _sensorId) const;
+      public: void OnCameraViewportEnabledChanged(
+                  uint64_t _sensorId, bool _enabled);
       public: bool PerformRayPick(
                   const remote::RayPickRequest &_req,
                   remote::RayPickReply &_rep);
@@ -234,6 +237,10 @@ namespace gz
                      const std::string &_name);
 
       private: RemoteScenePtr SharedThis();
+      private: size_t AssignSensorWorkerLocked(
+                   uint64_t _sensorId,
+                   const std::string &_name,
+                   size_t _workerCount);
       private: GeometryPtr CreatePrimitiveGeometry(
                    unsigned int _id, const std::string &_name,
                    remote::GeometryKind _kind);

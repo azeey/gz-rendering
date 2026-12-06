@@ -20,8 +20,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1330,4 +1332,499 @@ TEST(RemoteEnginePluginTest, ZeroCopyExternalSensorBufferRingEndToEnd)
   thermalPool.Close(true);
   segPool.Close(true);
   server.Close();
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteEnginePluginTest, MultiWorkerSensorShardingAndHybridTopology)
+{
+  const std::string session = "ut_multi_worker_sharding";
+  const std::string guiEp = "tcp/127.0.0.1:27460";
+  const std::string w0Ep = "tcp/127.0.0.1:27461";
+  const std::string w1Ep = "tcp/127.0.0.1:27462";
+  const std::string w2Ep = "tcp/127.0.0.1:27463";
+
+  struct MockEndpoint
+  {
+    std::string endpoint;
+    std::string backendName;
+    uint8_t workerTag = 0;
+    uint32_t handlerDelayMs = 0;
+    remote::RemoteTransport transport;
+    remote::SensorBufferPoolWriter pool;
+    std::mutex mtx;
+    std::set<std::string> seenNodes;
+    std::set<std::string> seenSensors;
+    std::vector<remote::TransformUpdate> seenTransforms;
+    std::atomic<uint32_t> deltaBatchCount{0};
+    std::atomic<uint32_t> sensorRpcCount{0};
+    std::atomic<uint32_t> handshakeCount{0};
+  };
+
+  std::atomic<int> inFlightWorkers{0};
+  std::atomic<int> maxInFlightWorkers{0};
+
+  const uint32_t w = 32u, h = 24u;
+  const uint64_t rgbBytes = static_cast<uint64_t>(w) * h * 3u;
+  const uint64_t depthOff = remote::AlignSensorPlaneOffset(rgbBytes);
+  const uint64_t depthBytes = static_cast<uint64_t>(w) * h * sizeof(float);
+  const uint32_t lidarW = 16u, lidarH = 4u;
+  const uint64_t lidarPlaneBytes =
+      static_cast<uint64_t>(lidarW) * lidarH * sizeof(float);
+  const uint64_t lidarIntOff = remote::AlignSensorPlaneOffset(lidarPlaneBytes);
+
+  auto setupMock = [&](MockEndpoint &_m,
+                       const std::string &_ep,
+                       const std::string &_name,
+                       uint8_t _tag,
+                       uint32_t _delayMs,
+                       bool _createPool,
+                       remote::BufferKind _poolKind)
+  {
+    _m.endpoint = _ep;
+    _m.backendName = _name;
+    _m.workerTag = _tag;
+    _m.handlerDelayMs = _delayMs;
+    ASSERT_TRUE(_m.transport.Open(_ep, /*_listenMode=*/true));
+
+    if (_createPool)
+    {
+      // Deliberately give EVERY sensor worker the exact same pool_id = 1,
+      // generation = 1 to verify disjoint SensorBufferPoolCache keying!
+      const uint64_t slotBytes =
+          std::max(depthOff + depthBytes, lidarIntOff + lidarPlaneBytes);
+      ASSERT_TRUE(_m.pool.Create(
+          /*_poolId=*/1u,
+          slotBytes,
+          remote::MakeShmSensorName(session + "_" + _name, 1u, 1u),
+          /*_generation=*/1u,
+          _poolKind));
+    }
+
+    ASSERT_TRUE(_m.transport.DeclareQueryable(
+        remote::topics::HandshakeQuery(session),
+        [&_m](const uint8_t *_data, size_t _len, std::vector<uint8_t> &_rep)
+        {
+          remote::HandshakeRequest req;
+          if (!remote::Decode(_data, _len, req))
+            return false;
+          _m.handshakeCount.fetch_add(1u, std::memory_order_relaxed);
+          remote::HandshakeReply rep;
+          rep.accepted = 1;
+          rep.authoritative_present =
+              (req.role == remote::ClientRole::Authoritative) ? 0u : 1u;
+          rep.client_id = 1u + _m.workerTag;
+          rep.world_epoch = 1u;
+          rep.supported_transports = remote::kTransportShm;
+          rep.backend_name = _m.backendName;
+          _rep = remote::Encode(rep);
+          return true;
+        }));
+
+    ASSERT_TRUE(_m.transport.DeclareSubscriber(
+        remote::topics::SceneDeltaPub(session),
+        [&_m](const uint8_t *_data, size_t _len, bool)
+        {
+          remote::SceneDeltaBatch batch;
+          if (!remote::Decode(_data, _len, batch))
+            return;
+          _m.deltaBatchCount.fetch_add(1u, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lk(_m.mtx);
+          for (const auto &n : batch.nodes)
+            _m.seenNodes.insert(n.name);
+          for (const auto &s : batch.sensors)
+            _m.seenSensors.insert(s.name);
+          for (const auto &t : batch.transforms)
+            _m.seenTransforms.push_back(t);
+        }));
+
+    ASSERT_TRUE(_m.transport.DeclareDirectQueryable(
+        remote::topics::SensorBatchQuery(session),
+        [&_m, &inFlightWorkers, &maxInFlightWorkers](
+            const uint8_t *_data, size_t _len,
+            const remote::RemoteTransport::DirectReplySink &_reply)
+        {
+          remote::SensorBatchTrigger trig;
+          if (!remote::Decode(_data, _len, trig))
+            return;
+          _m.sensorRpcCount.fetch_add(1u, std::memory_order_relaxed);
+
+          const int cur =
+              inFlightWorkers.fetch_add(1, std::memory_order_acq_rel) + 1;
+          int prevMax = maxInFlightWorkers.load(std::memory_order_relaxed);
+          while (cur > prevMax &&
+                 !maxInFlightWorkers.compare_exchange_weak(
+                     prevMax, cur, std::memory_order_acq_rel))
+          {
+          }
+
+          if (_m.handlerDelayMs > 0u)
+          {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(_m.handlerDelayMs));
+          }
+
+          remote::SensorBatchResult res;
+          res.world_epoch = trig.world_epoch;
+          res.batch_seq = trig.batch_seq;
+          res.sim_time = trig.sim_time;
+
+          for (const auto &it : trig.items)
+          {
+            remote::SensorResultItem r;
+            r.sensor_id = it.sensor_id;
+            r.width = it.width;
+            r.height = it.height;
+            r.output_mask = it.output_mask;
+
+            if (_m.pool.IsOpen())
+            {
+              uint32_t slot = 0;
+              uint8_t *dst = _m.pool.BeginWrite(slot);
+              if (it.output_mask & remote::kSensorOutIntensity)
+              {
+                float *rng = reinterpret_cast<float *>(dst);
+                float *inten = reinterpret_cast<float *>(dst + lidarIntOff);
+                for (size_t i = 0; i < static_cast<size_t>(lidarW) * lidarH; ++i)
+                {
+                  rng[i] = 2.0f + static_cast<float>(_m.workerTag);
+                  inten[i] = 0.5f;
+                }
+                const uint64_t seq = _m.pool.EndWrite(slot);
+                r.depth_buf = _m.pool.MakeDescriptor(
+                    slot, seq, 0u, lidarPlaneBytes, lidarW, lidarH,
+                    lidarW * sizeof(float),
+                    static_cast<uint32_t>(PF_FLOAT32_R));
+                r.intensity_buf = _m.pool.MakeDescriptor(
+                    slot, seq, lidarIntOff, lidarPlaneBytes, lidarW, lidarH,
+                    lidarW * sizeof(float),
+                    static_cast<uint32_t>(PF_FLOAT32_R));
+              }
+              else if (it.output_mask & remote::kSensorOutDepth)
+              {
+                std::memset(dst, static_cast<uint8_t>(50u + _m.workerTag), rgbBytes);
+                float *dp = reinterpret_cast<float *>(dst + depthOff);
+                for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
+                  dp[i] = 3.5f + static_cast<float>(_m.workerTag);
+                const uint64_t seq = _m.pool.EndWrite(slot);
+                r.rgb_buf = _m.pool.MakeDescriptor(
+                    slot, seq, 0u, rgbBytes, w, h, w * 3u,
+                    static_cast<uint32_t>(PF_R8G8B8));
+                r.depth_buf = _m.pool.MakeDescriptor(
+                    slot, seq, depthOff, depthBytes, w, h, w * sizeof(float),
+                    static_cast<uint32_t>(PF_FLOAT32_R));
+              }
+              else
+              {
+                const uint8_t tagVal =
+                    static_cast<uint8_t>(100u + _m.workerTag * 10u +
+                                         (it.sensor_id % 7u));
+                std::memset(dst, tagVal, rgbBytes);
+                const uint64_t seq = _m.pool.EndWrite(slot);
+                r.pixel_format = static_cast<uint32_t>(PF_R8G8B8);
+                r.rgb_buf = _m.pool.MakeDescriptor(
+                    slot, seq, 0u, rgbBytes, w, h, w * 3u,
+                    static_cast<uint32_t>(PF_R8G8B8));
+              }
+            }
+            res.results.push_back(std::move(r));
+          }
+
+          inFlightWorkers.fetch_sub(1, std::memory_order_acq_rel);
+          _reply.SendSensorBatchResult(res);
+        }));
+  };
+
+  MockEndpoint guiSrv, w0Srv, w1Srv, w2Srv;
+  setupMock(guiSrv, guiEp, "gui-medium", 0u, 0u, false,
+            remote::BufferKind::InlineCpu);
+  setupMock(w0Srv, w0Ep, "worker0-low", 1u, 50u, true,
+            remote::PreferredSensorBufferKind());
+  setupMock(w1Srv, w1Ep, "worker1-low", 2u, 50u, true,
+            remote::BufferKind::PosixShmRing);
+  setupMock(w2Srv, w2Ep, "worker2-low", 3u, 50u, true,
+            remote::PreferredSensorBufferKind());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  // 1. Hybrid GUI (:27460) + 3 dedicated sensor workers (:27461..:27463)
+  std::map<std::string, std::string> hybridParams = {
+      {"endpoint", guiEp},
+      {"sensor_endpoints", w0Ep + " , " + w1Ep + ", " + w2Ep + ", " + w1Ep},
+      {"session", session},
+      {"role", "authoritative"},
+      {"connect_timeout_ms", "2000"}};
+  RenderEngine *eng = rendering::engine("remote", hybridParams);
+  ASSERT_NE(nullptr, eng);
+  EXPECT_EQ(1u, guiSrv.handshakeCount.load());
+  EXPECT_EQ(1u, w0Srv.handshakeCount.load());
+  EXPECT_EQ(1u, w1Srv.handshakeCount.load());
+  EXPECT_EQ(1u, w2Srv.handshakeCount.load());
+
+  auto scene = eng->CreateScene("mw_hybrid_scene");
+  ASSERT_NE(nullptr, scene);
+  auto sceneIface =
+      std::dynamic_pointer_cast<remote::RemoteSceneInterface>(scene);
+  ASSERT_NE(nullptr, sceneIface);
+
+  // Create world visual + 1 GUI viewport camera + 5 sensors (incl. companion
+  // seg_cam_rgbCamera which MUST land on the same worker as seg_cam!)
+  auto linkVis = scene->CreateVisual("robot_link");
+  linkVis->AddGeometry(scene->CreateBox());
+  scene->RootVisual()->AddChild(linkVis);
+
+  auto guiCam = scene->CreateCamera("gui_viewport");
+  guiCam->SetImageWidth(w);
+  guiCam->SetImageHeight(h);
+  auto guiVp = std::dynamic_pointer_cast<remote::RemoteViewportInterface>(guiCam);
+  ASSERT_NE(nullptr, guiVp);
+  guiVp->SetViewportEnabled(true);
+  scene->RootVisual()->AddChild(guiCam);
+
+  auto frontCam = scene->CreateCamera("front_cam");
+  frontCam->SetImageWidth(w);
+  frontCam->SetImageHeight(h);
+  frontCam->SetImageFormat(PF_R8G8B8);
+  linkVis->AddChild(frontCam);
+
+  auto rgbdCam = scene->CreateDepthCamera("rgbd_cam");
+  rgbdCam->SetImageWidth(w);
+  rgbdCam->SetImageHeight(h);
+  linkVis->AddChild(rgbdCam);
+
+  auto lidar = scene->CreateGpuRays("gpu_lidar");
+  lidar->SetRayCount(lidarW);
+  lidar->SetVerticalRayCount(lidarH);
+  linkVis->AddChild(lidar);
+
+  auto segCam = scene->CreateSegmentationCamera("seg_cam");
+  segCam->SetImageWidth(w);
+  segCam->SetImageHeight(h);
+  segCam->EnableColoredMap(true);
+  linkVis->AddChild(segCam);
+
+  auto segRgb = scene->CreateCamera("seg_cam_rgbCamera");
+  segRgb->SetImageWidth(w);
+  segRgb->SetImageHeight(h);
+  segRgb->SetImageFormat(PF_R8G8B8);
+  linkVis->AddChild(segRgb);
+
+  // Flush initial scene deltas and verify fanout + scoped SensorUpserts
+  scene->PreRender();
+
+  // Wait briefly for Zenoh pub delivery on all 4 endpoints
+  for (int i = 0; i < 40; ++i)
+  {
+    if (guiSrv.deltaBatchCount.load() >= 1u &&
+        w0Srv.deltaBatchCount.load() >= 1u &&
+        w1Srv.deltaBatchCount.load() >= 1u &&
+        w2Srv.deltaBatchCount.load() >= 1u)
+    {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  // Verify deterministic round-robin + companion _rgbCamera grouping via the
+  // exact SensorUpserts received by each worker and GUI server:
+  //   guiSrv:  robot_link + gui_viewport ONLY (zero non-viewport sensors!)
+  //   worker0: robot_link + front_cam + seg_cam + seg_cam_rgbCamera
+  //   worker1: robot_link + rgbd_cam
+  //   worker2: robot_link + gpu_lidar
+  {
+    std::lock_guard<std::mutex> lk(guiSrv.mtx);
+    EXPECT_EQ(1u, guiSrv.seenNodes.count("robot_link"));
+    EXPECT_EQ(1u, guiSrv.seenSensors.count("gui_viewport"));
+    EXPECT_EQ(0u, guiSrv.seenSensors.count("front_cam"));
+    EXPECT_EQ(0u, guiSrv.seenSensors.count("rgbd_cam"));
+    EXPECT_EQ(0u, guiSrv.seenSensors.count("gpu_lidar"));
+    EXPECT_EQ(0u, guiSrv.seenSensors.count("seg_cam"));
+    EXPECT_EQ(0u, guiSrv.seenSensors.count("seg_cam_rgbCamera"));
+  }
+  {
+    std::lock_guard<std::mutex> lk(w0Srv.mtx);
+    EXPECT_EQ(1u, w0Srv.seenNodes.count("robot_link"));
+    EXPECT_EQ(0u, w0Srv.seenSensors.count("gui_viewport"));
+    EXPECT_EQ(1u, w0Srv.seenSensors.count("front_cam"));
+    EXPECT_EQ(1u, w0Srv.seenSensors.count("seg_cam"));
+    EXPECT_EQ(1u, w0Srv.seenSensors.count("seg_cam_rgbCamera"));
+    EXPECT_EQ(0u, w0Srv.seenSensors.count("rgbd_cam"));
+    EXPECT_EQ(0u, w0Srv.seenSensors.count("gpu_lidar"));
+  }
+  {
+    std::lock_guard<std::mutex> lk(w1Srv.mtx);
+    EXPECT_EQ(1u, w1Srv.seenNodes.count("robot_link"));
+    EXPECT_EQ(1u, w1Srv.seenSensors.count("rgbd_cam"));
+    EXPECT_EQ(1u, w1Srv.seenSensors.size());
+  }
+  {
+    std::lock_guard<std::mutex> lk(w2Srv.mtx);
+    EXPECT_EQ(1u, w2Srv.seenNodes.count("robot_link"));
+    EXPECT_EQ(1u, w2Srv.seenSensors.count("gpu_lidar"));
+    EXPECT_EQ(1u, w2Srv.seenSensors.size());
+  }
+
+  // Move robot_link and verify world transform fans out to ALL 4 endpoints
+  linkVis->SetLocalPosition(2.0, 3.0, 4.0);
+  scene->PreRender();
+  for (int i = 0; i < 40; ++i)
+  {
+    if (guiSrv.deltaBatchCount.load() >= 2u &&
+        w0Srv.deltaBatchCount.load() >= 2u &&
+        w1Srv.deltaBatchCount.load() >= 2u &&
+        w2Srv.deltaBatchCount.load() >= 2u)
+    {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  for (auto *srv : {&guiSrv, &w0Srv, &w1Srv, &w2Srv})
+  {
+    std::lock_guard<std::mutex> lk(srv->mtx);
+    bool sawMove = false;
+    for (const auto &tu : srv->seenTransforms)
+    {
+      if (tu.node_id == static_cast<uint64_t>(linkVis->Id()) &&
+          std::abs(tu.local_pose.px - 2.0) < 1e-5)
+      {
+        sawMove = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(sawMove) << "Missing robot_link transform on " << srv->backendName;
+  }
+
+  // Parallel ExecuteSensorBatch across all 3 workers (each sleeps 50 ms)
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(sceneIface->ExecuteSensorBatch(
+      std::chrono::milliseconds(33),
+      {"front_cam", "rgbd_cam", "gpu_lidar", "seg_cam", "seg_cam_rgbCamera"}));
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+
+  // Prove genuine parallelism: 3x50ms = 150ms serial vs ~55ms parallel,
+  // and at least 2 workers (typically all 3) overlapped in flight.
+  EXPECT_GE(maxInFlightWorkers.load(), 2);
+  EXPECT_LT(elapsedMs, 130);
+  EXPECT_EQ(0u, guiSrv.sensorRpcCount.load());
+  EXPECT_EQ(1u, w0Srv.sensorRpcCount.load());
+  EXPECT_EQ(1u, w1Srv.sensorRpcCount.load());
+  EXPECT_EQ(1u, w2Srv.sensorRpcCount.load());
+
+  // Verify each sensor received its worker's distinct zero-copy buffer data
+  // despite every worker using pool_id = 1!
+  Image frontImg = frontCam->CreateImage();
+  frontCam->Copy(frontImg);
+  const uint8_t expectedFront =
+      static_cast<uint8_t>(100u + 1u * 10u + (frontCam->Id() % 7u));
+  EXPECT_EQ(expectedFront, frontImg.Data<unsigned char>()[0]);
+
+  ASSERT_NE(nullptr, rgbdCam->DepthData());
+  EXPECT_FLOAT_EQ(5.5f, rgbdCam->DepthData()[0]);  // 3.5 + workerTag(2)
+
+  ASSERT_NE(nullptr, lidar->Data());
+  EXPECT_FLOAT_EQ(5.0f, lidar->Data()[0]);  // 2.0 + workerTag(3)
+
+  auto frontBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(frontCam);
+  auto rgbdBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(rgbdCam);
+  auto lidarBuf =
+      std::dynamic_pointer_cast<remote::RemoteSensorBufferInterface>(lidar);
+  ASSERT_NE(nullptr, frontBuf);
+  ASSERT_NE(nullptr, rgbdBuf);
+  ASSERT_NE(nullptr, lidarBuf);
+  EXPECT_TRUE(frontBuf->HasExternalBuffer(remote::SensorPlane::Rgb));
+  EXPECT_TRUE(rgbdBuf->HasExternalBuffer(remote::SensorPlane::Depth));
+  EXPECT_TRUE(lidarBuf->HasExternalBuffer(remote::SensorPlane::Depth));
+
+  // Direct unbatched single-sensor call routes to worker1 (never GUI!)
+  rgbdCam->PostRender();
+  rgbdCam->Render();
+  EXPECT_EQ(0u, guiSrv.sensorRpcCount.load());
+  EXPECT_EQ(2u, w1Srv.sensorRpcCount.load());
+
+  frontBuf.reset();
+  rgbdBuf.reset();
+  lidarBuf.reset();
+  segRgb.reset();
+  segCam.reset();
+  lidar.reset();
+  rgbdCam.reset();
+  frontCam.reset();
+  guiVp.reset();
+  guiCam.reset();
+  linkVis.reset();
+  sceneIface.reset();
+  eng->DestroyScene(scene);
+  scene.reset();
+  rendering::unloadEngine("remote");
+
+  // 2. Headless primary-reuse mode (endpoint == worker[0]): verify primary
+  //    does NOT receive duplicate SceneDeltaBatches and does NOT open a second
+  //    handshake to w0.
+  const uint32_t w0Before = w0Srv.deltaBatchCount.load();
+  const uint32_t w1Before = w1Srv.deltaBatchCount.load();
+  const uint32_t w0HsHeadlessBefore = w0Srv.handshakeCount.load();
+  const uint32_t w1HsHeadlessBefore = w1Srv.handshakeCount.load();
+  std::map<std::string, std::string> headlessParams = {
+      {"endpoint", w0Ep},
+      {"sensor_endpoints", w0Ep + "," + w1Ep},
+      {"session", session},
+      {"role", "authoritative"},
+      {"connect_timeout_ms", "2000"}};
+  eng = rendering::engine("remote", headlessParams);
+  ASSERT_NE(nullptr, eng);
+  EXPECT_EQ(w0HsHeadlessBefore + 1u, w0Srv.handshakeCount.load());
+  EXPECT_EQ(w1HsHeadlessBefore + 1u, w1Srv.handshakeCount.load());
+
+  scene = eng->CreateScene("mw_headless_scene");
+  ASSERT_NE(nullptr, scene);
+  auto boxVis = scene->CreateVisual("headless_box");
+  boxVis->AddGeometry(scene->CreateBox());
+  scene->RootVisual()->AddChild(boxVis);
+  scene->PreRender();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_EQ(w0Before + 1u, w0Srv.deltaBatchCount.load());
+  EXPECT_EQ(w1Before + 1u, w1Srv.deltaBatchCount.load());
+
+  boxVis.reset();
+  eng->DestroyScene(scene);
+  scene.reset();
+  rendering::unloadEngine("remote");
+
+  // 3. GUI OverlayClient / winID protection: even when
+  //    GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS is exported in env, a MinimalScene
+  //    GUI client (role=auto + winID) MUST NOT connect to sensor workers!
+  const uint32_t w0HsBefore = w0Srv.handshakeCount.load();
+  const uint32_t w1HsBefore = w1Srv.handshakeCount.load();
+  const std::string envVal = w0Ep + "," + w1Ep;
+#ifdef _WIN32
+  _putenv_s("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS", envVal.c_str());
+#else
+  ::setenv("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS", envVal.c_str(), 1);
+#endif
+  std::map<std::string, std::string> guiClientParams = {
+      {"endpoint", guiEp},
+      {"session", session},
+      {"role", "auto"},
+      {"winID", "12345"},
+      {"connect_timeout_ms", "2000"}};
+  eng = rendering::engine("remote", guiClientParams);
+  ASSERT_NE(nullptr, eng);
+  EXPECT_EQ(w0HsBefore, w0Srv.handshakeCount.load());
+  EXPECT_EQ(w1HsBefore, w1Srv.handshakeCount.load());
+  rendering::unloadEngine("remote");
+#ifdef _WIN32
+  _putenv_s("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS", "");
+#else
+  ::unsetenv("GZ_RENDERING_REMOTE_SENSOR_ENDPOINTS");
+#endif
+
+  w2Srv.pool.Close(true);
+  w1Srv.pool.Close(true);
+  w0Srv.pool.Close(true);
+  w2Srv.transport.Close();
+  w1Srv.transport.Close();
+  w0Srv.transport.Close();
+  guiSrv.transport.Close();
 }

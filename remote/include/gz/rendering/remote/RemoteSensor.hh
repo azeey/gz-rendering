@@ -116,6 +116,20 @@ namespace gz
       /// \brief Mark this sensor dirty so RemoteScene emits SensorUpsert.
       public: void MarkSensorDirty();
 
+      /// \brief Record which sensor worker index owns this sensor (for
+      /// worker-scoped SensorBufferPoolCache keying).
+      public: void SetAssignedWorkerIndex(uint32_t _workerIdx)
+      {
+        this->assignedWorkerIndex.store(_workerIdx, std::memory_order_release);
+      }
+
+      /// \brief Assigned sensor worker index (or
+      /// SensorBufferPoolCache::kDefaultWorkerIndex when unassigned).
+      public: uint32_t AssignedWorkerIndex() const
+      {
+        return this->assignedWorkerIndex.load(std::memory_order_acquire);
+      }
+
       /// \brief Pin an external buffer plane from a cached SensorBufferPoolReader.
       protected: bool AcquireExternalPlane(
                      remote::SensorPlane _plane,
@@ -132,6 +146,8 @@ namespace gz
 
       protected: bool hasPendingBatchResult = false;
       protected: std::vector<remote::PropertyKV> extProps;
+      protected: std::atomic<uint32_t> assignedWorkerIndex{
+                     remote::SensorBufferPoolCache::kDefaultWorkerIndex};
       protected: mutable std::mutex extBufMtx;
       protected: remote::SensorBufferPoolCache poolCache;
       protected: std::array<remote::RemoteSensorBufferLease, 5> activeExtLeases;
