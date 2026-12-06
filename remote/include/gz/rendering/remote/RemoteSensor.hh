@@ -393,8 +393,12 @@ namespace gz
       public: virtual void ApplyBatchResultMutable(
                   remote::SensorResultItem &_result) override;
 
+      private: void PopulateGpuRaysScan(
+                   const remote::SensorResultItem &_result);
+
       private: RemoteRenderTexturePtr renderTexture;
       private: std::vector<float> scanBuffer;  // 3 floats/ray: [range, intensity, 0]
+      private: bool scanUsesExternal = false;
       private: std::vector<uint32_t> lastSemanticIds;
       private: std::vector<uint8_t> lastReturnIndices;
       private: bool hasRayTable = false;
@@ -491,6 +495,7 @@ namespace gz
       public: virtual void Init() override;
       public: virtual void Render() override;
       public: virtual void PostRender() override;
+      public: virtual void Copy(Image &_image) const override;
       public: virtual common::ConnectionPtr ConnectNewWideAngleFrame(
                   std::function<void(const unsigned char *, unsigned int,
                   unsigned int, unsigned int,
@@ -507,6 +512,7 @@ namespace gz
 
       private: RemoteRenderTexturePtr wideTexture;
       private: std::vector<unsigned char> wideBuffer;
+      private: bool wideUsesExternal = false;
       private: common::EventT<void(const unsigned char *, unsigned int,
                    unsigned int, unsigned int,
                    const std::string &)> newWideAngleFrame;

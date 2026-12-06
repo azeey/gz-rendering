@@ -17,8 +17,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <gz/common/Mesh.hh>
 #include <gz/common/MeshManager.hh>
@@ -34,6 +39,122 @@ using namespace rendering;
 
 namespace
 {
+  struct CachedMeshMeta
+  {
+    math::AxisAlignedBox localBounds;
+    std::vector<std::pair<unsigned int, std::string>> subMeshes;
+  };
+
+  struct MeshMetaCacheKey
+  {
+    std::string meshName;
+    std::string subMeshFilter;
+    unsigned int subMeshCount = 0;
+    unsigned int vertexCount = 0;
+
+    bool operator==(const MeshMetaCacheKey &_o) const
+    {
+      return subMeshCount == _o.subMeshCount &&
+             vertexCount == _o.vertexCount &&
+             meshName == _o.meshName &&
+             subMeshFilter == _o.subMeshFilter;
+    }
+  };
+
+  struct MeshMetaCacheKeyHash
+  {
+    size_t operator()(const MeshMetaCacheKey &_k) const noexcept
+    {
+      size_t h = std::hash<std::string>{}(_k.meshName);
+      auto mix = [&h](size_t _v) noexcept
+      {
+        h ^= _v + static_cast<size_t>(0x9e3779b97f4a7c15ull) +
+             (h << 6) + (h >> 2);
+      };
+      mix(std::hash<std::string>{}(_k.subMeshFilter));
+      mix(std::hash<unsigned int>{}(_k.subMeshCount));
+      mix(std::hash<unsigned int>{}(_k.vertexCount));
+      return h;
+    }
+  };
+
+  /// \brief Cache AABB + disambiguated submesh names per unique common::Mesh so
+  /// instanced visuals (e.g. Warehouse shelves/pallets) never rescan 487k+
+  /// vertices on every CreateMesh() call.
+  CachedMeshMeta GetOrExtractMeshMeta(
+      const common::Mesh *_cmesh, const std::string &_subMeshFilter)
+  {
+    MeshMetaCacheKey key;
+    key.meshName = _cmesh->Name();
+    key.subMeshFilter = _subMeshFilter;
+    key.subMeshCount = _cmesh->SubMeshCount();
+    key.vertexCount = _cmesh->VertexCount();
+
+    static std::mutex cacheMtx;
+    static std::unordered_map<MeshMetaCacheKey, CachedMeshMeta,
+                              MeshMetaCacheKeyHash> metaCache;
+
+    const bool cacheable = !key.meshName.empty();
+    if (cacheable)
+    {
+      std::lock_guard<std::mutex> lk(cacheMtx);
+      auto it = metaCache.find(key);
+      if (it != metaCache.end())
+        return it->second;
+    }
+
+    CachedMeshMeta meta;
+    meta.localBounds = math::AxisAlignedBox(_cmesh->Min(), _cmesh->Max());
+    const unsigned int count = _cmesh->SubMeshCount();
+    meta.subMeshes.reserve(count);
+    std::unordered_set<std::string> usedNames;
+    usedNames.reserve(count * 2u + 1u);
+
+    for (unsigned int i = 0; i < count; ++i)
+    {
+      auto sm = _cmesh->SubMeshByIndex(i).lock();
+      if (!sm)
+        continue;
+      if (!_subMeshFilter.empty() && sm->Name() != _subMeshFilter)
+        continue;
+
+      std::string rsmName = sm->Name();
+      if (rsmName.empty())
+        rsmName = "SubMesh(" + std::to_string(i) + ")";
+      if (usedNames.count(rsmName) > 0u)
+      {
+        const std::string base = rsmName;
+        unsigned int suffix = i;
+        do
+        {
+          rsmName = base + "(" + std::to_string(suffix++) + ")";
+        } while (usedNames.count(rsmName) > 0u);
+      }
+      usedNames.insert(rsmName);
+      meta.subMeshes.emplace_back(i, std::move(rsmName));
+    }
+
+    if (cacheable)
+    {
+      std::lock_guard<std::mutex> lk(cacheMtx);
+      if (metaCache.size() >= 1024u)
+        metaCache.clear();
+      metaCache.emplace(std::move(key), meta);
+    }
+    return meta;
+  }
+
+  bool LooksLikeMeshFileOrUri(const std::string &_uri, remote::AssetKind _kind)
+  {
+    if (_uri.empty())
+      return false;
+    if (_kind != remote::AssetKind::Unknown)
+      return true;
+    return _uri.find('/') != std::string::npos ||
+           _uri.find('\\') != std::string::npos ||
+           _uri.find("://") != std::string::npos;
+  }
+
   remote::AssetKind GuessMeshAssetKind(const std::string &_uri)
   {
     std::string lower = _uri;
@@ -239,20 +360,37 @@ void RemoteMesh::Destroy()
 void RemoteMesh::LoadFromDescriptor(const MeshDescriptor &_desc)
 {
   this->meshDescriptor = _desc;
-  this->meshDescriptor.Load();
 
-  // URI-first AssetRef
+  // Populate meshName from explicit common::Mesh if caller left meshName empty.
+  if (this->meshDescriptor.mesh && this->meshDescriptor.meshName.empty())
+    this->meshDescriptor.meshName = this->meshDescriptor.mesh->Name();
+
+  // URI-first AssetRef: never force MeshDescriptor::Load() (which logs gzerr
+  // or pulls in MeshManager lookups) when the caller passes a URI-only
+  // MeshDescriptor for remote rendering!
+  const remote::AssetKind guessedKind =
+      GuessMeshAssetKind(this->meshDescriptor.meshName);
+  const bool isUriBacked =
+      LooksLikeMeshFileOrUri(this->meshDescriptor.meshName, guessedKind);
+
+  if (!this->meshDescriptor.mesh && !isUriBacked &&
+      !this->meshDescriptor.meshName.empty())
+  {
+    this->meshDescriptor.Load();
+  }
+
   if (!this->meshDescriptor.meshName.empty())
   {
     this->geomKind = remote::GeometryKind::MeshUri;
     this->assetRef.uri = this->meshDescriptor.meshName;
     this->assetRef.asset_id = remote::HashAssetUri64(this->assetRef.uri);
-    this->assetRef.kind = GuessMeshAssetKind(this->assetRef.uri);
+    this->assetRef.kind = guessedKind;
     this->assetRef.submesh_name = this->meshDescriptor.subMeshName;
     this->assetRef.center_submesh = this->meshDescriptor.centerSubMesh;
   }
 
-  // Extract local AABB & submesh table from common::Mesh if available
+  // Extract cached local AABB & submesh table from common::Mesh if already
+  // loaded in memory (without triggering any disk/Assimp load).
   if (this->subMeshes)
     this->subMeshes->RemoveAll();
 
@@ -264,102 +402,70 @@ void RemoteMesh::LoadFromDescriptor(const MeshDescriptor &_desc)
   }
   if (cmesh)
   {
-    this->localBounds = math::AxisAlignedBox(cmesh->Min(), cmesh->Max());
-    const unsigned int count = cmesh->SubMeshCount();
-    for (unsigned int i = 0; i < count; ++i)
+    const auto meta =
+        GetOrExtractMeshMeta(cmesh, this->meshDescriptor.subMeshName);
+    this->localBounds = meta.localBounds;
+    if (this->subMeshes)
     {
-      auto smWeak = cmesh->SubMeshByIndex(i);
-      auto sm = smWeak.lock();
-      if (!sm)
-        continue;
-      if (!this->meshDescriptor.subMeshName.empty() &&
-          sm->Name() != this->meshDescriptor.subMeshName)
+      for (const auto &[smId, smName] : meta.subMeshes)
       {
-        continue;
-      }
-      auto rsm = RemoteSubMeshPtr(new RemoteSubMesh());
-      rsm->scene = this->scene;
-      rsm->id = i;
-      // Multi-primitive glTF/Collada meshes often share one name across
-      // multiple common::SubMeshes (or leave submesh names empty). Ensure
-      // BaseStore names are unique while keeping the first occurrence intact.
-      std::string rsmName = sm->Name();
-      if (rsmName.empty())
-        rsmName = "SubMesh(" + std::to_string(i) + ")";
-      if (this->subMeshes && this->subMeshes->ContainsName(rsmName))
-      {
-        const std::string base = rsmName;
-        unsigned int suffix = i;
-        do
-        {
-          rsmName = base + "(" + std::to_string(suffix++) + ")";
-        } while (this->subMeshes->ContainsName(rsmName));
-      }
-      rsm->name = std::move(rsmName);
-      if (this->subMeshes)
+        auto rsm = RemoteSubMeshPtr(new RemoteSubMesh());
+        rsm->scene = this->scene;
+        rsm->id = smId;
+        rsm->name = smName;
         this->subMeshes->Add(rsm);
+      }
     }
 
     // If mesh has no on-disk URI (e.g. procedurally constructed common::Mesh),
     // also attach compact inline vertex/index buffers as fallback.
-    if (this->assetRef.uri.empty() ||
-        this->assetRef.kind == remote::AssetKind::Unknown)
+    if (!isUriBacked)
     {
-      bool hasFile = false;
-      if (!this->assetRef.uri.empty())
+      const unsigned int count = cmesh->SubMeshCount();
+      this->geomKind = remote::GeometryKind::MeshInline;
+      this->hasInlineMesh = true;
+      this->inlineMesh.mesh_id =
+          this->assetRef.asset_id != 0 ? this->assetRef.asset_id
+                                       : static_cast<uint64_t>(this->id);
+      this->inlineMesh.positions.clear();
+      this->inlineMesh.normals.clear();
+      this->inlineMesh.uvs.clear();
+      this->inlineMesh.indices.clear();
+      uint32_t baseVertex = 0;
+      for (unsigned int i = 0; i < count; ++i)
       {
-        // Only treat as on-disk URI if it looks like a real path or URI
-        hasFile = (this->assetRef.uri.find('/') != std::string::npos ||
-                   this->assetRef.uri.find('\\') != std::string::npos ||
-                   this->assetRef.uri.find("://") != std::string::npos);
-      }
-      if (!hasFile)
-      {
-        this->geomKind = remote::GeometryKind::MeshInline;
-        this->hasInlineMesh = true;
-        this->inlineMesh.mesh_id =
-            this->assetRef.asset_id != 0 ? this->assetRef.asset_id
-                                         : static_cast<uint64_t>(this->id);
-        this->inlineMesh.positions.clear();
-        this->inlineMesh.normals.clear();
-        this->inlineMesh.uvs.clear();
-        this->inlineMesh.indices.clear();
-        uint32_t baseVertex = 0;
-        for (unsigned int i = 0; i < count; ++i)
+        auto sm = cmesh->SubMeshByIndex(i).lock();
+        if (!sm)
+          continue;
+        const unsigned int vcount = sm->VertexCount();
+        const bool hasN = sm->NormalCount() == vcount;
+        const bool hasUv = sm->TexCoordCount() == vcount;
+        for (unsigned int v = 0; v < vcount; ++v)
         {
-          auto sm = cmesh->SubMeshByIndex(i).lock();
-          if (!sm)
-            continue;
-          const unsigned int vcount = sm->VertexCount();
-          const bool hasN = sm->NormalCount() == vcount;
-          const bool hasUv = sm->TexCoordCount() == vcount;
-          for (unsigned int v = 0; v < vcount; ++v)
+          const auto &p = sm->Vertex(v);
+          this->inlineMesh.positions.push_back(static_cast<float>(p.X()));
+          this->inlineMesh.positions.push_back(static_cast<float>(p.Y()));
+          this->inlineMesh.positions.push_back(static_cast<float>(p.Z()));
+          if (hasN)
           {
-            const auto &p = sm->Vertex(v);
-            this->inlineMesh.positions.push_back(static_cast<float>(p.X()));
-            this->inlineMesh.positions.push_back(static_cast<float>(p.Y()));
-            this->inlineMesh.positions.push_back(static_cast<float>(p.Z()));
-            if (hasN)
-            {
-              const auto &n = sm->Normal(v);
-              this->inlineMesh.normals.push_back(static_cast<float>(n.X()));
-              this->inlineMesh.normals.push_back(static_cast<float>(n.Y()));
-              this->inlineMesh.normals.push_back(static_cast<float>(n.Z()));
-            }
-            if (hasUv)
-            {
-              const auto &uv = sm->TexCoord(v);
-              this->inlineMesh.uvs.push_back(static_cast<float>(uv.X()));
-              this->inlineMesh.uvs.push_back(static_cast<float>(uv.Y()));
-            }
+            const auto &n = sm->Normal(v);
+            this->inlineMesh.normals.push_back(static_cast<float>(n.X()));
+            this->inlineMesh.normals.push_back(static_cast<float>(n.Y()));
+            this->inlineMesh.normals.push_back(static_cast<float>(n.Z()));
           }
-          const unsigned int icount = sm->IndexCount();
-          for (unsigned int idx = 0; idx < icount; ++idx)
+          if (hasUv)
           {
-            this->inlineMesh.indices.push_back(baseVertex + sm->Index(idx));
+            const auto &uv = sm->TexCoord(v);
+            this->inlineMesh.uvs.push_back(static_cast<float>(uv.X()));
+            this->inlineMesh.uvs.push_back(static_cast<float>(uv.Y()));
           }
-          baseVertex += vcount;
         }
+        const unsigned int icount = sm->IndexCount();
+        for (unsigned int idx = 0; idx < icount; ++idx)
+        {
+          this->inlineMesh.indices.push_back(baseVertex + sm->Index(idx));
+        }
+        baseVertex += vcount;
       }
     }
   }

@@ -191,6 +191,7 @@ class gz::rendering::RemoteScenePrivate
   public: math::Color ambientLight{0.4f, 0.4f, 0.4f, 1.0f};
   public: bool skyEnabled = false;
   public: bool sceneConfigDirty = true;
+  public: std::atomic<bool> anyDirty{true};
   public: std::vector<remote::PropertyKV> sceneExtProps;
 
   public: mutable std::mutex dirtyMtx;
@@ -332,6 +333,7 @@ void RemoteScene::SetAmbientLight(const math::Color &_color)
   this->dataPtr->ambientLight = _color;
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->sceneConfigDirty = true;
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 //////////////////////////////////////////////////
@@ -340,6 +342,7 @@ void RemoteScene::SetBackgroundColor(const math::Color &_color)
   BaseScene::SetBackgroundColor(_color);
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->sceneConfigDirty = true;
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 //////////////////////////////////////////////////
@@ -348,6 +351,7 @@ void RemoteScene::SetSkyEnabled(bool _enabled)
   this->dataPtr->skyEnabled = _enabled;
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->sceneConfigDirty = true;
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 //////////////////////////////////////////////////
@@ -366,11 +370,13 @@ void RemoteScene::SetSceneExtensionProperty(const remote::PropertyKV &_prop)
     {
       kv = _prop;
       this->dataPtr->sceneConfigDirty = true;
+      this->dataPtr->anyDirty.store(true, std::memory_order_release);
       return;
     }
   }
   this->dataPtr->sceneExtProps.push_back(_prop);
   this->dataPtr->sceneConfigDirty = true;
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 //////////////////////////////////////////////////
@@ -544,6 +550,7 @@ void RemoteScene::MarkNodeCreated(uint64_t _nodeId)
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->dirtyDestroyNodes.erase(_nodeId);
   this->dataPtr->dirtyCreates.insert(_nodeId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkNodeTransformDirty(uint64_t _nodeId, bool _reparent)
@@ -552,6 +559,7 @@ void RemoteScene::MarkNodeTransformDirty(uint64_t _nodeId, bool _reparent)
   this->dataPtr->dirtyTransforms.insert(_nodeId);
   if (_reparent)
     this->dataPtr->dirtyReparents.insert(_nodeId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkNodeDestroyed(uint64_t _nodeId)
@@ -561,7 +569,10 @@ void RemoteScene::MarkNodeDestroyed(uint64_t _nodeId)
   this->dataPtr->dirtyTransforms.erase(_nodeId);
   this->dataPtr->dirtyReparents.erase(_nodeId);
   if (this->dataPtr->syncedNodes.erase(_nodeId) > 0)
+  {
     this->dataPtr->dirtyDestroyNodes.insert(_nodeId);
+    this->dataPtr->anyDirty.store(true, std::memory_order_release);
+  }
 }
 
 void RemoteScene::MarkMaterialDirty(uint64_t _matId)
@@ -569,6 +580,7 @@ void RemoteScene::MarkMaterialDirty(uint64_t _matId)
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->dirtyDestroyMaterials.erase(_matId);
   this->dataPtr->dirtyMaterials.insert(_matId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkMaterialDestroyed(uint64_t _matId)
@@ -577,6 +589,7 @@ void RemoteScene::MarkMaterialDestroyed(uint64_t _matId)
   this->dataPtr->dirtyMaterials.erase(_matId);
   this->dataPtr->materialsById.erase(_matId);
   this->dataPtr->dirtyDestroyMaterials.insert(_matId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkLightDirty(uint64_t _lightId)
@@ -584,6 +597,7 @@ void RemoteScene::MarkLightDirty(uint64_t _lightId)
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->dirtyDestroyLights.erase(_lightId);
   this->dataPtr->dirtyLights.insert(_lightId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkLightDestroyed(uint64_t _lightId)
@@ -591,6 +605,7 @@ void RemoteScene::MarkLightDestroyed(uint64_t _lightId)
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->dirtyLights.erase(_lightId);
   this->dataPtr->dirtyDestroyLights.insert(_lightId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkSensorDirty(uint64_t _sensorId)
@@ -598,6 +613,7 @@ void RemoteScene::MarkSensorDirty(uint64_t _sensorId)
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->dirtyDestroySensors.erase(_sensorId);
   this->dataPtr->dirtySensors.insert(_sensorId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkSensorDestroyed(uint64_t _sensorId)
@@ -609,6 +625,7 @@ void RemoteScene::MarkSensorDestroyed(uint64_t _sensorId)
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->dirtySensors.erase(_sensorId);
   this->dataPtr->dirtyDestroySensors.insert(_sensorId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::RegisterDynamicGeometry(
@@ -625,6 +642,7 @@ void RemoteScene::MarkDynamicGeometryDirty(uint64_t _geomId)
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
   this->dataPtr->dirtyDestroyDynamicGeoms.erase(_geomId);
   this->dataPtr->dirtyDynamicGeoms.insert(_geomId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::MarkDynamicGeometryDestroyed(uint64_t _geomId)
@@ -633,6 +651,7 @@ void RemoteScene::MarkDynamicGeometryDestroyed(uint64_t _geomId)
   this->dataPtr->dirtyDynamicGeoms.erase(_geomId);
   this->dataPtr->dynamicGeoms.erase(_geomId);
   this->dataPtr->dirtyDestroyDynamicGeoms.insert(_geomId);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 void RemoteScene::QueueVisualFlagsUpdate(
@@ -654,6 +673,7 @@ void RemoteScene::QueueVisualFlagsUpdate(
     }
   }
   this->dataPtr->dirtyVisualFlags.push_back(_flags);
+  this->dataPtr->anyDirty.store(true, std::memory_order_release);
 }
 
 uint64_t RemoteScene::NextDynamicGeomId()
@@ -718,6 +738,7 @@ void RemoteScene::OnCameraViewportEnabledChanged(
   {
     this->dataPtr->pendingWorkerSensorDestroys[it->second].push_back(_sensorId);
     this->dataPtr->sensorIdToWorker.erase(it);
+    this->dataPtr->anyDirty.store(true, std::memory_order_release);
   }
   if (auto rs = std::dynamic_pointer_cast<RemoteSensor>(
           this->SensorById(static_cast<unsigned int>(_sensorId))))
@@ -730,6 +751,11 @@ void RemoteScene::OnCameraViewportEnabledChanged(
 //////////////////////////////////////////////////
 void RemoteScene::FlushSceneDeltas()
 {
+  // Lock-free fast-exit for no-op flushes (e.g. ExecuteSensorBatch immediately
+  // after PreRender, or static frames): avoids mutexes and vector allocations.
+  if (!this->dataPtr->anyDirty.load(std::memory_order_acquire))
+    return;
+
   auto *eng = RemoteRenderEngine::Instance();
   const auto workers = eng->SensorWorkers();
   const bool multiWorker = !workers.empty() && !this->IsOverlayClient();
@@ -1014,6 +1040,7 @@ void RemoteScene::FlushSceneDeltas()
     this->dataPtr->dirtyDestroySensors.clear();
     this->dataPtr->dirtyDestroyMaterials.clear();
     this->dataPtr->dirtyDestroyDynamicGeoms.clear();
+    this->dataPtr->anyDirty.store(false, std::memory_order_release);
 
     if (batch.Empty() && !hasPendingWorkerDestroys)
       return;

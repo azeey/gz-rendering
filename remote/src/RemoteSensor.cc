@@ -17,6 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if defined(__aarch64__)
+  #include <arm_neon.h>
+#endif
 
 #include <gz/common/Console.hh>
 
@@ -125,7 +128,18 @@ namespace
       {
         const uint8_t *s = _view.data + static_cast<size_t>(y) * srcStride;
         uint8_t *d = dst + static_cast<size_t>(y) * dstStride;
-        for (unsigned int x = 0; x < dstW; ++x)
+        unsigned int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16u <= dstW; x += 16u)
+        {
+          const uint8x16x4_t rgba = vld4q_u8(s);
+          const uint8x16x3_t rgb = {{rgba.val[0], rgba.val[1], rgba.val[2]}};
+          vst3q_u8(d, rgb);
+          s += 64;
+          d += 48;
+        }
+#endif
+        for (; x < dstW; ++x)
         {
           d[0] = s[0];
           d[1] = s[1];
@@ -137,13 +151,93 @@ namespace
       return;
     }
 
-    if (srcFmt == PF_R8G8B8 && dstFmt == PF_R8G8B8A8)
+    if (srcFmt == PF_R8G8B8A8 && dstFmt == PF_B8G8R8)
     {
       for (unsigned int y = 0; y < dstH; ++y)
       {
         const uint8_t *s = _view.data + static_cast<size_t>(y) * srcStride;
         uint8_t *d = dst + static_cast<size_t>(y) * dstStride;
-        for (unsigned int x = 0; x < dstW; ++x)
+        unsigned int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16u <= dstW; x += 16u)
+        {
+          const uint8x16x4_t rgba = vld4q_u8(s);
+          const uint8x16x3_t bgr = {{rgba.val[2], rgba.val[1], rgba.val[0]}};
+          vst3q_u8(d, bgr);
+          s += 64;
+          d += 48;
+        }
+#endif
+        for (; x < dstW; ++x)
+        {
+          d[0] = s[2];
+          d[1] = s[1];
+          d[2] = s[0];
+          s += 4;
+          d += 3;
+        }
+      }
+      return;
+    }
+
+    if (srcFmt == PF_R8G8B8A8 && dstFmt == PF_L8)
+    {
+#if defined(__aarch64__)
+      const uint8x8_t c77 = vdup_n_u8(77u);
+      const uint8x8_t c150 = vdup_n_u8(150u);
+      const uint8x8_t c29 = vdup_n_u8(29u);
+#endif
+      for (unsigned int y = 0; y < dstH; ++y)
+      {
+        const uint8_t *s = _view.data + static_cast<size_t>(y) * srcStride;
+        uint8_t *d = dst + static_cast<size_t>(y) * dstStride;
+        unsigned int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16u <= dstW; x += 16u)
+        {
+          const uint8x16x4_t rgba = vld4q_u8(s);
+          uint16x8_t lo = vmull_u8(vget_low_u8(rgba.val[0]), c77);
+          lo = vmlal_u8(lo, vget_low_u8(rgba.val[1]), c150);
+          lo = vmlal_u8(lo, vget_low_u8(rgba.val[2]), c29);
+          uint16x8_t hi = vmull_u8(vget_high_u8(rgba.val[0]), c77);
+          hi = vmlal_u8(hi, vget_high_u8(rgba.val[1]), c150);
+          hi = vmlal_u8(hi, vget_high_u8(rgba.val[2]), c29);
+          vst1q_u8(d + x, vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8)));
+          s += 64;
+        }
+#endif
+        for (; x < dstW; ++x)
+        {
+          d[x] = static_cast<uint8_t>(
+              (77u * s[0] + 150u * s[1] + 29u * s[2]) >> 8);
+          s += 4;
+        }
+      }
+      return;
+    }
+
+    if (srcFmt == PF_R8G8B8 && dstFmt == PF_R8G8B8A8)
+    {
+#if defined(__aarch64__)
+      const uint8x16_t alpha255 = vdupq_n_u8(255u);
+#endif
+      for (unsigned int y = 0; y < dstH; ++y)
+      {
+        const uint8_t *s = _view.data + static_cast<size_t>(y) * srcStride;
+        uint8_t *d = dst + static_cast<size_t>(y) * dstStride;
+        unsigned int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16u <= dstW; x += 16u)
+        {
+          const uint8x16x3_t rgb = vld3q_u8(s);
+          const uint8x16x4_t rgba = {
+              {rgb.val[0], rgb.val[1], rgb.val[2], alpha255}};
+          vst4q_u8(d, rgba);
+          s += 48;
+          d += 64;
+        }
+#endif
+        for (; x < dstW; ++x)
         {
           d[0] = s[0];
           d[1] = s[1];
@@ -162,7 +256,18 @@ namespace
       {
         const uint8_t *s = _view.data + static_cast<size_t>(y) * srcStride;
         uint8_t *d = dst + static_cast<size_t>(y) * dstStride;
-        for (unsigned int x = 0; x < dstW; ++x)
+        unsigned int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16u <= dstW; x += 16u)
+        {
+          const uint8x16x3_t rgb = vld3q_u8(s);
+          const uint8x16x3_t bgr = {{rgb.val[2], rgb.val[1], rgb.val[0]}};
+          vst3q_u8(d, bgr);
+          s += 48;
+          d += 48;
+        }
+#endif
+        for (; x < dstW; ++x)
         {
           d[0] = s[2];
           d[1] = s[1];
@@ -176,11 +281,31 @@ namespace
 
     if (srcFmt == PF_R8G8B8 && dstFmt == PF_L8)
     {
+#if defined(__aarch64__)
+      const uint8x8_t c77 = vdup_n_u8(77u);
+      const uint8x8_t c150 = vdup_n_u8(150u);
+      const uint8x8_t c29 = vdup_n_u8(29u);
+#endif
       for (unsigned int y = 0; y < dstH; ++y)
       {
         const uint8_t *s = _view.data + static_cast<size_t>(y) * srcStride;
         uint8_t *d = dst + static_cast<size_t>(y) * dstStride;
-        for (unsigned int x = 0; x < dstW; ++x)
+        unsigned int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16u <= dstW; x += 16u)
+        {
+          const uint8x16x3_t rgb = vld3q_u8(s);
+          uint16x8_t lo = vmull_u8(vget_low_u8(rgb.val[0]), c77);
+          lo = vmlal_u8(lo, vget_low_u8(rgb.val[1]), c150);
+          lo = vmlal_u8(lo, vget_low_u8(rgb.val[2]), c29);
+          uint16x8_t hi = vmull_u8(vget_high_u8(rgb.val[0]), c77);
+          hi = vmlal_u8(hi, vget_high_u8(rgb.val[1]), c150);
+          hi = vmlal_u8(hi, vget_high_u8(rgb.val[2]), c29);
+          vst1q_u8(d + x, vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8)));
+          s += 48;
+        }
+#endif
+        for (; x < dstW; ++x)
         {
           d[x] = static_cast<uint8_t>(
               (77u * s[0] + 150u * s[1] + 29u * s[2]) >> 8);
@@ -1283,7 +1408,8 @@ void RemoteDepthCamera::SynthesizeRgbPointCloud(
     return;
 
   const double hfovRad = this->HFOV().Radian();
-  if (_w != this->lutWidth || _h != this->lutHeight || hfovRad != this->lutHfov)
+  if (_w != this->lutWidth || _h != this->lutHeight ||
+      std::abs(hfovRad - this->lutHfov) > 1e-12)
   {
     const double halfFov = std::max(1e-4, hfovRad * 0.5);
     const double fl = static_cast<double>(_w) / (2.0 * std::tan(halfFov));
@@ -1311,16 +1437,46 @@ void RemoteDepthCamera::SynthesizeRgbPointCloud(
   float *dst = this->rgbPointCloud.data();
   const float *tanYaw = this->tanYawLut.data();
 
-  if (_rgb && (_rgbChannels == 3u || _rgbChannels == 4u))
+#if defined(__aarch64__)
+  const uint32x4_t absMask = vdupq_n_u32(0x7FFFFFFFu);
+  const uint32x4_t infBits = vdupq_n_u32(0x7F800000u);
+#endif
+
+  if (_rgb && _rgbChannels == 4u)
   {
     const uint32_t rowStride =
-        (_rgbStrideBytes >= _w * _rgbChannels) ? _rgbStrideBytes
-                                               : (_w * _rgbChannels);
+        (_rgbStrideBytes >= _w * 4u) ? _rgbStrideBytes : (_w * 4u);
+#if defined(__aarch64__)
+    const uint32x4_t alphaLowByte = vdupq_n_u32(0x000000FFu);
+#endif
     for (uint32_t j = 0; j < _h; ++j)
     {
       const float ty = this->tanPitchLut[j];
       const uint8_t *rgb = _rgb + static_cast<size_t>(j) * rowStride;
-      for (uint32_t i = 0; i < _w; ++i)
+      uint32_t i = 0;
+#if defined(__aarch64__)
+      const float32x4_t tyVec = vdupq_n_f32(ty);
+      for (; i + 4u <= _w; i += 4u)
+      {
+        const float32x4_t d = vld1q_f32(depth);
+        const float32x4_t tx = vld1q_f32(tanYaw + i);
+        const uint32x4_t fin =
+            vcltq_u32(vandq_u32(vreinterpretq_u32_f32(d), absMask), infBits);
+        const float32x4_t outY = vbslq_f32(fin, vmulq_f32(d, tx), d);
+        const float32x4_t outZ = vbslq_f32(fin, vmulq_f32(d, tyVec), d);
+        // Little-endian RGBA8 [R,G,B,A] -> vrev32q_u8 [A,B,G,R] -> or 0xFF
+        // gives exact (R<<24)|(G<<16)|(B<<8)|0xFF in 2 instructions.
+        const uint8x16_t raw = vld1q_u8(rgb);
+        const uint32x4_t packed = vorrq_u32(
+            vreinterpretq_u32_u8(vrev32q_u8(raw)), alphaLowByte);
+        const float32x4x4_t out = {{d, outY, outZ, vreinterpretq_f32_u32(packed)}};
+        vst4q_f32(dst, out);
+        depth += 4;
+        rgb += 16;
+        dst += 16;
+      }
+#endif
+      for (; i < _w; ++i)
       {
         const float d = *depth++;
         const bool fin = std::isfinite(d);
@@ -1333,17 +1489,100 @@ void RemoteDepthCamera::SynthesizeRgbPointCloud(
             (static_cast<uint32_t>(rgb[2]) << 8) | 0xFFu;
         std::memcpy(dst + 3, &packed, sizeof(float));
         dst += 4;
-        rgb += _rgbChannels;
+        rgb += 4;
+      }
+    }
+  }
+  else if (_rgb && _rgbChannels == 3u)
+  {
+    const uint32_t rowStride =
+        (_rgbStrideBytes >= _w * 3u) ? _rgbStrideBytes : (_w * 3u);
+#if defined(__aarch64__)
+    const uint8x16_t ffVec = vdupq_n_u8(0xFFu);
+#endif
+    for (uint32_t j = 0; j < _h; ++j)
+    {
+      const float ty = this->tanPitchLut[j];
+      const uint8_t *rgb = _rgb + static_cast<size_t>(j) * rowStride;
+      uint32_t i = 0;
+#if defined(__aarch64__)
+      const float32x4_t tyVec = vdupq_n_f32(ty);
+      for (; i + 16u <= _w; i += 16u)
+      {
+        const uint8x16x3_t rgb3 = vld3q_u8(rgb);
+        const uint16x8_t loFb =
+            vreinterpretq_u16_u8(vzip1q_u8(ffVec, rgb3.val[2]));
+        const uint16x8_t hiFb =
+            vreinterpretq_u16_u8(vzip2q_u8(ffVec, rgb3.val[2]));
+        const uint16x8_t loGr =
+            vreinterpretq_u16_u8(vzip1q_u8(rgb3.val[1], rgb3.val[0]));
+        const uint16x8_t hiGr =
+            vreinterpretq_u16_u8(vzip2q_u8(rgb3.val[1], rgb3.val[0]));
+        const float32x4_t c[4] = {
+            vreinterpretq_f32_u16(vzip1q_u16(loFb, loGr)),
+            vreinterpretq_f32_u16(vzip2q_u16(loFb, loGr)),
+            vreinterpretq_f32_u16(vzip1q_u16(hiFb, hiGr)),
+            vreinterpretq_f32_u16(vzip2q_u16(hiFb, hiGr))};
+        for (uint32_t g = 0; g < 4u; ++g)
+        {
+          const float32x4_t d = vld1q_f32(depth + g * 4u);
+          const float32x4_t tx = vld1q_f32(tanYaw + i + g * 4u);
+          const uint32x4_t fin =
+              vcltq_u32(vandq_u32(vreinterpretq_u32_f32(d), absMask), infBits);
+          const float32x4_t outY = vbslq_f32(fin, vmulq_f32(d, tx), d);
+          const float32x4_t outZ = vbslq_f32(fin, vmulq_f32(d, tyVec), d);
+          const float32x4x4_t out = {{d, outY, outZ, c[g]}};
+          vst4q_f32(dst + g * 16u, out);
+        }
+        depth += 16;
+        rgb += 48;
+        dst += 64;
+      }
+#endif
+      for (; i < _w; ++i)
+      {
+        const float d = *depth++;
+        const bool fin = std::isfinite(d);
+        dst[0] = d;
+        dst[1] = fin ? (d * tanYaw[i]) : d;
+        dst[2] = fin ? (d * ty) : d;
+        const uint32_t packed =
+            (static_cast<uint32_t>(rgb[0]) << 24) |
+            (static_cast<uint32_t>(rgb[1]) << 16) |
+            (static_cast<uint32_t>(rgb[2]) << 8) | 0xFFu;
+        std::memcpy(dst + 3, &packed, sizeof(float));
+        dst += 4;
+        rgb += 3;
       }
     }
   }
   else
   {
     const float whitePacked = PackRgbaToFloat(255u, 255u, 255u, 255u);
+#if defined(__aarch64__)
+    const float32x4_t whiteVec = vdupq_n_f32(whitePacked);
+#endif
     for (uint32_t j = 0; j < _h; ++j)
     {
       const float ty = this->tanPitchLut[j];
-      for (uint32_t i = 0; i < _w; ++i)
+      uint32_t i = 0;
+#if defined(__aarch64__)
+      const float32x4_t tyVec = vdupq_n_f32(ty);
+      for (; i + 4u <= _w; i += 4u)
+      {
+        const float32x4_t d = vld1q_f32(depth);
+        const float32x4_t tx = vld1q_f32(tanYaw + i);
+        const uint32x4_t fin =
+            vcltq_u32(vandq_u32(vreinterpretq_u32_f32(d), absMask), infBits);
+        const float32x4_t outY = vbslq_f32(fin, vmulq_f32(d, tx), d);
+        const float32x4_t outZ = vbslq_f32(fin, vmulq_f32(d, tyVec), d);
+        const float32x4x4_t out = {{d, outY, outZ, whiteVec}};
+        vst4q_f32(dst, out);
+        depth += 4;
+        dst += 16;
+      }
+#endif
+      for (; i < _w; ++i)
       {
         const float d = *depth++;
         const bool fin = std::isfinite(d);
@@ -1695,11 +1934,21 @@ void RemoteGpuRays::PostRender()
   const unsigned int hCount = static_cast<unsigned int>(std::max(1, this->RangeCount()));
   const unsigned int vCount = static_cast<unsigned int>(std::max(1, this->VerticalRangeCount()));
   const size_t expected = static_cast<size_t>(hCount) * vCount * this->channels;
-  if (this->scanBuffer.size() < expected)
-    this->scanBuffer.assign(expected, math::INF_F);
 
   if (this->newGpuRaysFrame.ConnectionCount() > 0u)
   {
+    remote::RemoteSensorBufferLease lease;
+    if (this->scanUsesExternal &&
+        this->LatestExternalBuffer(remote::SensorPlane::Depth, lease) &&
+        lease.ByteLength() >= expected * sizeof(float))
+    {
+      this->newGpuRaysFrame(
+          reinterpret_cast<const float *>(lease.Data()),
+          hCount, vCount, this->channels, "PF_FLOAT32_RGB");
+      return;
+    }
+    if (this->scanBuffer.size() < expected)
+      this->scanBuffer.assign(expected, math::INF_F);
     this->newGpuRaysFrame(
         this->scanBuffer.data(), hCount, vCount,
         this->channels, "PF_FLOAT32_RGB");
@@ -1708,6 +1957,7 @@ void RemoteGpuRays::PostRender()
 
 void RemoteGpuRays::Destroy()
 {
+  this->scanUsesExternal = false;
   if (this->renderTexture)
   {
     this->renderTexture->Destroy();
@@ -1718,12 +1968,35 @@ void RemoteGpuRays::Destroy()
 
 const float *RemoteGpuRays::Data() const
 {
+  if (this->scanUsesExternal)
+  {
+    if (const uint8_t *p = this->ExternalPlaneData(remote::SensorPlane::Depth))
+      return reinterpret_cast<const float *>(p);
+  }
   return this->scanBuffer.empty() ? nullptr : this->scanBuffer.data();
 }
 
 void RemoteGpuRays::Copy(float *_dataDest)
 {
-  if (!_dataDest || this->scanBuffer.empty())
+  if (!_dataDest)
+    return;
+  if (this->scanUsesExternal)
+  {
+    const unsigned int hCount =
+        static_cast<unsigned int>(std::max(1, this->RangeCount()));
+    const unsigned int vCount =
+        static_cast<unsigned int>(std::max(1, this->VerticalRangeCount()));
+    const size_t expectedBytes =
+        static_cast<size_t>(hCount) * vCount * this->channels * sizeof(float);
+    remote::RemoteSensorBufferLease lease;
+    if (this->LatestExternalBuffer(remote::SensorPlane::Depth, lease) &&
+        lease.ByteLength() >= expectedBytes)
+    {
+      std::memcpy(_dataDest, lease.Data(), expectedBytes);
+      return;
+    }
+  }
+  if (this->scanBuffer.empty())
     return;
   std::memcpy(
       _dataDest, this->scanBuffer.data(),
@@ -1797,28 +2070,72 @@ remote::SensorTriggerItem RemoteGpuRays::ToTriggerItem() const
   return item;
 }
 
-void RemoteGpuRays::ApplyBatchResult(const remote::SensorResultItem &_result)
+void RemoteGpuRays::PopulateGpuRaysScan(
+    const remote::SensorResultItem &_result)
 {
   const uint32_t hCount = _result.width > 0
       ? _result.width : static_cast<uint32_t>(std::max(1, this->RangeCount()));
   const uint32_t vCount = _result.height > 0
       ? _result.height : static_cast<uint32_t>(std::max(1, this->VerticalRangeCount()));
   const size_t n = static_cast<size_t>(hCount) * vCount;
-  this->scanBuffer.resize(n * 3u);
 
   const float *depthPtr = _result.depth_data.data();
   size_t depthN = _result.depth_data.size();
+  bool depthIsInterleavedRgb = false;
   remote::SensorBufferView depthView;
   if (_result.depth_buf.IsExternal() &&
       this->AcquireExternalPlane(remote::SensorPlane::Depth, _result.depth_buf) &&
       this->ExternalPlaneData(remote::SensorPlane::Depth, &depthView) != nullptr)
   {
-    depthPtr = reinterpret_cast<const float *>(depthView.data);
-    depthN = static_cast<size_t>(depthView.byte_length / sizeof(float));
+    if (depthView.pixel_format == static_cast<uint32_t>(PF_FLOAT32_RGB) &&
+        depthView.byte_length >= n * 3u * sizeof(float))
+    {
+      depthIsInterleavedRgb = true;
+      depthPtr = reinterpret_cast<const float *>(depthView.data);
+      depthN = n;
+    }
+    else
+    {
+      depthPtr = reinterpret_cast<const float *>(depthView.data);
+      depthN = static_cast<size_t>(depthView.byte_length / sizeof(float));
+    }
   }
   else
   {
     this->ClearExternalPlane(remote::SensorPlane::Depth);
+  }
+
+  // Zero-copy fast path: renderer already wrote interleaved PF_FLOAT32_RGB
+  // ([range, intensity, 0]) straight into the external ring slot and no
+  // client-side range clamping is active.
+  if (depthIsInterleavedRgb && !this->clamping)
+  {
+    this->ClearExternalPlane(remote::SensorPlane::Intensity);
+    this->scanUsesExternal = true;
+    return;
+  }
+
+  this->scanUsesExternal = false;
+  this->scanBuffer.resize(n * 3u);
+  float *dst = this->scanBuffer.data();
+
+  if (depthIsInterleavedRgb)
+  {
+    // Clamping active on interleaved external buffer
+    this->ClearExternalPlane(remote::SensorPlane::Intensity);
+    const float minV = this->dataMinVal;
+    const float maxV = this->dataMaxVal;
+    for (size_t i = 0; i < n; ++i)
+    {
+      float range = depthPtr[i * 3u];
+      if (range < minV) range = minV;
+      if (range > maxV) range = maxV;
+      dst[0] = range;
+      dst[1] = depthPtr[i * 3u + 1u];
+      dst[2] = depthPtr[i * 3u + 2u];
+      dst += 3;
+    }
+    return;
   }
 
   const float *intPtr = _result.intensity_data.data();
@@ -1837,24 +2154,72 @@ void RemoteGpuRays::ApplyBatchResult(const remote::SensorResultItem &_result)
     this->ClearExternalPlane(remote::SensorPlane::Intensity);
   }
 
-  float *dst = this->scanBuffer.data();
   const bool doClamp = this->clamping;
   const float minV = this->dataMinVal;
   const float maxV = this->dataMaxVal;
 
-  for (size_t i = 0; i < n; ++i)
+  if (!doClamp && depthN >= n && intN >= n)
   {
-    float range = (i < depthN) ? depthPtr[i] : math::INF_F;
-    if (doClamp)
+    size_t i = 0;
+#if defined(__aarch64__)
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (; i + 4u <= n; i += 4u)
     {
-      if (range < minV) range = minV;
-      if (range > maxV) range = maxV;
+      const float32x4x3_t packed = {
+          {vld1q_f32(depthPtr + i), vld1q_f32(intPtr + i), zero}};
+      vst3q_f32(dst, packed);
+      dst += 12;
     }
-    dst[0] = range;
-    dst[1] = (i < intN) ? intPtr[i] : 0.0f;
-    dst[2] = 0.0f;
-    dst += 3;
+#endif
+    for (; i < n; ++i)
+    {
+      dst[0] = depthPtr[i];
+      dst[1] = intPtr[i];
+      dst[2] = 0.0f;
+      dst += 3;
+    }
   }
+  else if (!doClamp && depthN >= n && intN == 0u)
+  {
+    size_t i = 0;
+#if defined(__aarch64__)
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (; i + 4u <= n; i += 4u)
+    {
+      const float32x4x3_t packed = {{vld1q_f32(depthPtr + i), zero, zero}};
+      vst3q_f32(dst, packed);
+      dst += 12;
+    }
+#endif
+    for (; i < n; ++i)
+    {
+      dst[0] = depthPtr[i];
+      dst[1] = 0.0f;
+      dst[2] = 0.0f;
+      dst += 3;
+    }
+  }
+  else
+  {
+    for (size_t i = 0; i < n; ++i)
+    {
+      float range = (i < depthN) ? depthPtr[i] : math::INF_F;
+      if (doClamp)
+      {
+        if (range < minV) range = minV;
+        if (range > maxV) range = maxV;
+      }
+      dst[0] = range;
+      dst[1] = (i < intN) ? intPtr[i] : 0.0f;
+      dst[2] = 0.0f;
+      dst += 3;
+    }
+  }
+}
+
+void RemoteGpuRays::ApplyBatchResult(const remote::SensorResultItem &_result)
+{
+  this->PopulateGpuRaysScan(_result);
 
   remote::SensorBufferView semView;
   if (_result.semantic_buf.IsExternal() &&
@@ -1882,62 +2247,7 @@ void RemoteGpuRays::ApplyBatchResult(const remote::SensorResultItem &_result)
 
 void RemoteGpuRays::ApplyBatchResultMutable(remote::SensorResultItem &_result)
 {
-  const uint32_t hCount = _result.width > 0
-      ? _result.width : static_cast<uint32_t>(std::max(1, this->RangeCount()));
-  const uint32_t vCount = _result.height > 0
-      ? _result.height : static_cast<uint32_t>(std::max(1, this->VerticalRangeCount()));
-  const size_t n = static_cast<size_t>(hCount) * vCount;
-  this->scanBuffer.resize(n * 3u);
-
-  const float *depthPtr = _result.depth_data.data();
-  size_t depthN = _result.depth_data.size();
-  remote::SensorBufferView depthView;
-  if (_result.depth_buf.IsExternal() &&
-      this->AcquireExternalPlane(remote::SensorPlane::Depth, _result.depth_buf) &&
-      this->ExternalPlaneData(remote::SensorPlane::Depth, &depthView) != nullptr)
-  {
-    depthPtr = reinterpret_cast<const float *>(depthView.data);
-    depthN = static_cast<size_t>(depthView.byte_length / sizeof(float));
-  }
-  else
-  {
-    this->ClearExternalPlane(remote::SensorPlane::Depth);
-  }
-
-  const float *intPtr = _result.intensity_data.data();
-  size_t intN = _result.intensity_data.size();
-  remote::SensorBufferView intView;
-  if (_result.intensity_buf.IsExternal() &&
-      this->AcquireExternalPlane(
-          remote::SensorPlane::Intensity, _result.intensity_buf) &&
-      this->ExternalPlaneData(remote::SensorPlane::Intensity, &intView) != nullptr)
-  {
-    intPtr = reinterpret_cast<const float *>(intView.data);
-    intN = static_cast<size_t>(intView.byte_length / sizeof(float));
-  }
-  else
-  {
-    this->ClearExternalPlane(remote::SensorPlane::Intensity);
-  }
-
-  float *dst = this->scanBuffer.data();
-  const bool doClamp = this->clamping;
-  const float minV = this->dataMinVal;
-  const float maxV = this->dataMaxVal;
-
-  for (size_t i = 0; i < n; ++i)
-  {
-    float range = (i < depthN) ? depthPtr[i] : math::INF_F;
-    if (doClamp)
-    {
-      if (range < minV) range = minV;
-      if (range > maxV) range = maxV;
-    }
-    dst[0] = range;
-    dst[1] = (i < intN) ? intPtr[i] : 0.0f;
-    dst[2] = 0.0f;
-    dst += 3;
-  }
+  this->PopulateGpuRaysScan(_result);
 
   remote::SensorBufferView semView;
   if (_result.semantic_buf.IsExternal() &&
@@ -2388,11 +2698,46 @@ void RemoteWideAngleCamera::PostRender()
     return;
   const unsigned int w = this->ImageWidth();
   const unsigned int h = this->ImageHeight();
-  const unsigned int ch = PixelUtil::ChannelCount(this->ImageFormat());
+  const PixelFormat dstFmt = this->ImageFormat();
+  const unsigned int ch = PixelUtil::ChannelCount(dstFmt);
+  remote::RemoteSensorBufferLease lease;
+  if (this->wideUsesExternal &&
+      this->LatestExternalBuffer(remote::SensorPlane::Rgb, lease))
+  {
+    const auto &v = lease.View();
+    const PixelFormat srcFmt = ResolveExternalPixelFormat(v);
+    const uint32_t tightRow = w * PixelUtil::BytesPerPixel(srcFmt);
+    if (srcFmt == dstFmt && v.width == w && v.height == h &&
+        (v.stride_bytes == 0 || v.stride_bytes == tightRow) &&
+        static_cast<uint64_t>(tightRow) * h <= v.byte_length)
+    {
+      this->newWideAngleFrame(
+          lease.Data(), w, h, ch, PixelUtil::Name(dstFmt));
+      return;
+    }
+    Image img = this->CreateImage();
+    CopyExternalPixelsToImage(v, img);
+    this->newWideAngleFrame(
+        img.Data<unsigned char>(), w, h, ch, PixelUtil::Name(dstFmt));
+    return;
+  }
   if (this->wideBuffer.size() < static_cast<size_t>(w) * h * ch)
     this->wideBuffer.assign(static_cast<size_t>(w) * h * ch, 0u);
   this->newWideAngleFrame(
-      this->wideBuffer.data(), w, h, ch, PixelUtil::Name(this->ImageFormat()));
+      this->wideBuffer.data(), w, h, ch, PixelUtil::Name(dstFmt));
+}
+
+void RemoteWideAngleCamera::Copy(Image &_image) const
+{
+  remote::RemoteSensorBufferLease lease;
+  if (this->wideUsesExternal &&
+      this->LatestExternalBuffer(remote::SensorPlane::Rgb, lease))
+  {
+    CopyExternalPixelsToImage(lease.View(), _image);
+    return;
+  }
+  if (this->wideTexture)
+    this->wideTexture->Copy(_image);
 }
 
 common::ConnectionPtr RemoteWideAngleCamera::ConnectNewWideAngleFrame(
@@ -2428,28 +2773,15 @@ remote::SensorTriggerItem RemoteWideAngleCamera::ToTriggerItem() const
 void RemoteWideAngleCamera::ApplyBatchResult(
     const remote::SensorResultItem &_result)
 {
-  remote::SensorBufferView rgbView;
   if (_result.rgb_buf.IsExternal() &&
-      this->AcquireExternalPlane(remote::SensorPlane::Rgb, _result.rgb_buf) &&
-      this->ExternalPlaneData(remote::SensorPlane::Rgb, &rgbView) != nullptr)
+      this->AcquireExternalPlane(remote::SensorPlane::Rgb, _result.rgb_buf))
   {
-    this->wideBuffer.resize(static_cast<size_t>(rgbView.byte_length));
-    if (rgbView.byte_length > 0)
-    {
-      std::memcpy(
-          this->wideBuffer.data(), rgbView.data,
-          static_cast<size_t>(rgbView.byte_length));
-    }
-    if (this->wideTexture && !this->wideBuffer.empty())
-    {
-      this->wideTexture->SetPixelData(
-          this->wideBuffer.data(), this->wideBuffer.size(),
-          _result.width, _result.height, ResolveExternalPixelFormat(rgbView));
-    }
+    this->wideUsesExternal = true;
     this->hasPendingBatchResult = true;
     return;
   }
   this->ClearExternalPlane(remote::SensorPlane::Rgb);
+  this->wideUsesExternal = false;
   this->wideBuffer = _result.rgb_data;
   if (this->wideTexture && !this->wideBuffer.empty())
   {
@@ -2463,12 +2795,15 @@ void RemoteWideAngleCamera::ApplyBatchResult(
 void RemoteWideAngleCamera::ApplyBatchResultMutable(
     remote::SensorResultItem &_result)
 {
-  if (_result.rgb_buf.IsExternal())
+  if (_result.rgb_buf.IsExternal() &&
+      this->AcquireExternalPlane(remote::SensorPlane::Rgb, _result.rgb_buf))
   {
-    this->ApplyBatchResult(_result);
+    this->wideUsesExternal = true;
+    this->hasPendingBatchResult = true;
     return;
   }
   this->ClearExternalPlane(remote::SensorPlane::Rgb);
+  this->wideUsesExternal = false;
   this->wideBuffer.swap(_result.rgb_data);
   if (this->wideTexture && !this->wideBuffer.empty())
   {
