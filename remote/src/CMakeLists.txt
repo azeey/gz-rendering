@@ -15,6 +15,11 @@ target_include_directories(${remote_target}
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+target_compile_definitions(${remote_target}
+  PRIVATE
+    GZ_RENDERING_REMOTE_IN_LIB=1
+)
+
 target_link_libraries(${remote_target}
   PUBLIC
     ${gz-common_LIBRARIES}
@@ -27,7 +32,7 @@ if (NOT EMSCRIPTEN)
   target_link_libraries(${remote_target} PRIVATE zenohc::lib)
 
   if (UNIX AND NOT APPLE)
-    target_link_libraries(${remote_target} PRIVATE rt)
+    target_link_libraries(${remote_target} PRIVATE rt ${CMAKE_DL_LIBS})
   endif()
 
   # Ensure libzenohc directory is in INSTALL_RPATH so dlopen resolves it cleanly

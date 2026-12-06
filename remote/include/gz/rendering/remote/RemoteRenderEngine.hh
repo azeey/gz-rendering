@@ -127,6 +127,14 @@ namespace gz
       /// \brief Ensure all configured sensor workers have completed Handshake.
       public: bool EnsureSensorWorkersConnected(uint64_t _timeoutMs = 500);
 
+      /// \brief Configured embedded headless renderer backend name ("filament",
+      /// "bevy", or "" when running out-of-process).
+      public: std::string EmbeddedBackendName() const;
+
+      /// \brief True when one or more in-process embedded renderer instances
+      /// are currently running inside this process.
+      public: bool HasEmbeddedBackends() const;
+
       protected: virtual bool LoadImpl(
                      const std::map<std::string, std::string> &_params) override;
       protected: virtual bool InitImpl() override;
@@ -136,6 +144,8 @@ namespace gz
 
       private: void InitSensorWorkers();
       private: void CloseSensorWorkers();
+      private: bool StartEmbeddedBackends();
+      private: void StopEmbeddedBackends();
       private: bool SpawnRendererProcess();
       private: void StopRendererProcess();
 

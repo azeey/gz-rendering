@@ -213,6 +213,7 @@ namespace gz
         kTransportShm         = 1u << 0,
         kTransportVideo       = 1u << 1,
         kTransportGpuZeroCopy = 1u << 2,
+        kTransportInProc      = 1u << 3,
       };
 
       enum CapabilitiesFlags : uint64_t
@@ -330,6 +331,7 @@ namespace gz
         DmaBufRing        = 3,  // Linux DMA-BUF ring contract (FD + sync timeline)
         CudaIpcRing       = 4,  // CUDA IPC ring contract (future)
         SharedArrayBuffer = 5,  // Browser SharedArrayBuffer 4-slot sub-ring (Wasm)
+        InProcHeap        = 6,  // In-process ref-counted 16KiB-aligned heap ring
       };
 
       enum VisualFlagBits : uint32_t

@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "gz/rendering/config.hh"
+#include "gz/rendering/remote/InProcBus.hh"
 #include "gz/rendering/remote/RemoteProtocol.hh"
 
 #ifdef _WIN32
@@ -407,6 +408,63 @@ namespace gz
         return oss.str();
       }
 
+      /// \brief Format an InProcHeap sensor pool_name
+      /// ("inproc:<pool_id>:<byte_size>").
+      inline std::string MakeInProcPoolName(
+          uint64_t _inprocPoolId, uint64_t _byteSize)
+      {
+        return "inproc:" + std::to_string(_inprocPoolId) + ":" +
+               std::to_string(_byteSize);
+      }
+
+      /// \brief Strictly parse an InProcHeap sensor pool_name
+      /// ("inproc:<pool_id>:<byte_size>"). Validates non-zero pool_id and
+      /// minimum header size.
+      inline bool ParseInProcPoolName(
+          std::string_view _poolName,
+          uint64_t &_outPoolId,
+          uint64_t &_outSize)
+      {
+        if (_poolName.size() < 10u || _poolName.substr(0, 7) != "inproc:")
+          return false;
+        const size_t colon = _poolName.find(':', 7u);
+        if (colon == std::string_view::npos || colon == 7u ||
+            colon + 1u >= _poolName.size())
+        {
+          return false;
+        }
+        auto parseU64 = [](std::string_view _tok, uint64_t &_val) -> bool
+        {
+          if (_tok.empty())
+            return false;
+          uint64_t acc = 0;
+          constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+          for (char c : _tok)
+          {
+            if (c < '0' || c > '9')
+              return false;
+            const uint64_t digit = static_cast<uint64_t>(c - '0');
+            if (acc > (kMax - digit) / 10ull)
+              return false;
+            acc = acc * 10ull + digit;
+          }
+          _val = acc;
+          return true;
+        };
+        uint64_t pid = 0;
+        uint64_t sz = 0;
+        if (!parseU64(_poolName.substr(7u, colon - 7u), pid) ||
+            !parseU64(_poolName.substr(colon + 1u), sz))
+        {
+          return false;
+        }
+        if (pid == 0u || sz < sizeof(SensorBufferPoolHeader))
+          return false;
+        _outPoolId = pid;
+        _outSize = sz;
+        return true;
+      }
+
       /// \brief Format a SharedArrayBuffer sensor sub-ring pool_name
       /// ("sab:<pool_byte_offset>:<pool_byte_size>").
       inline std::string MakeSabPoolName(
@@ -509,6 +567,8 @@ namespace gz
               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
           if (v == "inline" || v == "off" || v == "0")
             return BufferKind::InlineCpu;
+          if (v == "inproc" || v == "inproc_heap")
+            return BufferKind::InProcHeap;
           if (v == "sab" || v == "shared_array_buffer")
             return BufferKind::SharedArrayBuffer;
           if (v == "shm" || v == "posix" || v == "posix_shm")
@@ -555,7 +615,8 @@ namespace gz
             uint64_t _minSlotBytes,
             const std::string &_shmName,
             uint32_t _generation = 1u,
-            BufferKind _preferredKind = PreferredSensorBufferKind())
+            BufferKind _preferredKind = PreferredSensorBufferKind(),
+            const gz_inproc_api_t *_inprocApi = nullptr)
         {
           this->Close(true);
           if (_minSlotBytes == 0 || _preferredKind == BufferKind::InlineCpu)
@@ -572,6 +633,35 @@ namespace gz
               actualKind == BufferKind::CudaIpcRing)
           {
             actualKind = BufferKind::PosixShmRing;
+          }
+
+          if (actualKind == BufferKind::InProcHeap)
+          {
+            const gz_inproc_api_t *ipApi = ResolveInProcApi(_inprocApi);
+            if (!ipApi || !ipApi->alloc_inproc_pool ||
+                !ipApi->release_inproc_pool)
+            {
+              return false;
+            }
+            uint64_t ipPoolId = 0;
+            void *ptr = nullptr;
+            if (!ipApi->alloc_inproc_pool(
+                    static_cast<size_t>(totalBytes), &ipPoolId, &ptr) ||
+                !ptr || ipPoolId == 0u)
+            {
+              return false;
+            }
+            this->base_ = static_cast<uint8_t *>(ptr);
+            this->mappedBytes_ = static_cast<size_t>(totalBytes);
+            this->ownsMapping_ = false;
+            this->inprocPoolId_ = ipPoolId;
+            this->inprocApi_ = ipApi;
+            this->kind_ = BufferKind::InProcHeap;
+            this->iosurfaceId_ = 0;
+            this->poolName_ = MakeInProcPoolName(ipPoolId, totalBytes);
+            this->InitHeader(_poolId, _generation, this->kind_,
+                             slotBytes, totalBytes, 0u, headerRegion);
+            return true;
           }
 
 #ifdef __APPLE__
@@ -734,6 +824,15 @@ namespace gz
             this->mappedBytes_ = 0;
           }
 #endif
+          if (this->inprocPoolId_ != 0u && this->inprocApi_ &&
+              this->inprocApi_->release_inproc_pool)
+          {
+            this->inprocApi_->release_inproc_pool(this->inprocPoolId_);
+            this->inprocPoolId_ = 0u;
+            this->inprocApi_ = nullptr;
+            this->base_ = nullptr;
+            this->mappedBytes_ = 0;
+          }
           if (this->base_)
           {
             if (this->ownsMapping_)
@@ -766,6 +865,8 @@ namespace gz
           (void)_unlink;
 #endif
           this->ownsMapping_ = false;
+          this->inprocPoolId_ = 0u;
+          this->inprocApi_ = nullptr;
           this->poolName_.clear();
           this->kind_ = BufferKind::InlineCpu;
           this->poolId_ = 0;
@@ -780,6 +881,8 @@ namespace gz
         public: uint32_t PoolId() const { return this->poolId_; }
         public: uint32_t Generation() const { return this->generation_; }
         public: uint32_t IosurfaceId() const { return this->iosurfaceId_; }
+        public: uint64_t InProcPoolId() const { return this->inprocPoolId_; }
+        public: size_t MappedBytes() const { return this->mappedBytes_; }
         public: void *IosurfaceRef() const
         {
 #ifdef __APPLE__
@@ -975,6 +1078,8 @@ namespace gz
         private: std::string poolName_;
         private: uint32_t lastWrittenSlot_ = kSensorRingSlotNone;
         private: uint64_t nextFrameSeq_ = 0;
+        private: uint64_t inprocPoolId_ = 0;
+        private: const gz_inproc_api_t *inprocApi_ = nullptr;
 #ifdef __APPLE__
         private: void *iosurface_ = nullptr;
         private: bool surfaceLocked_ = false;
@@ -998,11 +1103,52 @@ namespace gz
         public: SensorBufferPoolReader &operator=(
                     const SensorBufferPoolReader &) = delete;
 
-        public: bool Open(const ExternalBufferDescriptor &_desc)
+        public: bool Open(
+            const ExternalBufferDescriptor &_desc,
+            const gz_inproc_api_t *_inprocApi = nullptr)
         {
           this->Close();
           if (!_desc.IsExternal())
             return false;
+
+          if (_desc.kind == BufferKind::InProcHeap)
+          {
+            uint64_t ipPoolId = 0;
+            uint64_t expectedSize = 0;
+            if (!ParseInProcPoolName(_desc.pool_name, ipPoolId, expectedSize))
+              return false;
+            const gz_inproc_api_t *ipApi = ResolveInProcApi(_inprocApi);
+            if (!ipApi || !ipApi->retain_inproc_pool ||
+                !ipApi->release_inproc_pool)
+            {
+              return false;
+            }
+            void *ptr = nullptr;
+            size_t allocBytes = 0;
+            if (!ipApi->retain_inproc_pool(ipPoolId, &ptr, &allocBytes) ||
+                !ptr || allocBytes < expectedSize)
+            {
+              if (ptr)
+                ipApi->release_inproc_pool(ipPoolId);
+              return false;
+            }
+            if (!ValidateHeader(ptr, allocBytes))
+            {
+              ipApi->release_inproc_pool(ipPoolId);
+              return false;
+            }
+            this->base_ = static_cast<uint8_t *>(ptr);
+            this->mappedBytes_ = allocBytes;
+            this->ownsMapping_ = false;
+            this->inprocPoolId_ = ipPoolId;
+            this->inprocApi_ = ipApi;
+            this->kind_ = BufferKind::InProcHeap;
+            this->poolId_ = _desc.pool_id;
+            this->generation_ = _desc.generation;
+            this->iosurfaceId_ = 0;
+            this->poolName_ = _desc.pool_name;
+            return true;
+          }
 
           if (_desc.kind == BufferKind::IosurfaceRing)
           {
@@ -1262,6 +1408,15 @@ namespace gz
             this->mappedBytes_ = 0;
           }
 #endif
+          if (this->inprocPoolId_ != 0u && this->inprocApi_ &&
+              this->inprocApi_->release_inproc_pool)
+          {
+            this->inprocApi_->release_inproc_pool(this->inprocPoolId_);
+            this->inprocPoolId_ = 0u;
+            this->inprocApi_ = nullptr;
+            this->base_ = nullptr;
+            this->mappedBytes_ = 0;
+          }
           if (this->base_)
           {
             if (this->ownsMapping_)
@@ -1301,6 +1456,8 @@ namespace gz
           }
 #endif
           this->ownsMapping_ = false;
+          this->inprocPoolId_ = 0u;
+          this->inprocApi_ = nullptr;
           this->kind_ = BufferKind::InlineCpu;
           this->poolId_ = 0;
           this->generation_ = 0;
@@ -1344,8 +1501,11 @@ namespace gz
             return this->poolName_ ==
                    detail::NormalizeSensorShmName(_desc.pool_name);
           }
-          if (this->kind_ == BufferKind::SharedArrayBuffer)
+          if (this->kind_ == BufferKind::SharedArrayBuffer ||
+              this->kind_ == BufferKind::InProcHeap)
+          {
             return this->poolName_ == _desc.pool_name;
+          }
           return false;
         }
 
@@ -1563,6 +1723,8 @@ namespace gz
         private: uint32_t generation_ = 0;
         private: uint32_t iosurfaceId_ = 0;
         private: std::string poolName_;
+        private: uint64_t inprocPoolId_ = 0;
+        private: const gz_inproc_api_t *inprocApi_ = nullptr;
 #ifdef __EMSCRIPTEN__
         private: bool sabOpen_ = false;
         private: uint64_t sabOffset_ = 0;
@@ -1645,7 +1807,8 @@ namespace gz
             k.iosurface_id = _desc.iosurface_id;
           else if (_desc.kind == BufferKind::PosixShmRing)
             k.pool_name = detail::NormalizeSensorShmName(_desc.pool_name);
-          else if (_desc.kind == BufferKind::SharedArrayBuffer)
+          else if (_desc.kind == BufferKind::SharedArrayBuffer ||
+                   _desc.kind == BufferKind::InProcHeap)
             k.pool_name = _desc.pool_name;
           return k;
         }

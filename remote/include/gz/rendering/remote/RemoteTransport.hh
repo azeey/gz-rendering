@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "gz/rendering/config.hh"
+#include "gz/rendering/remote/InProcBus.hh"
 #include "gz/rendering/remote/RemoteProtocol.hh"
 #include "gz/rendering/remote/SabControlRing.hh"
 
@@ -82,6 +83,11 @@ namespace gz
 #ifdef __EMSCRIPTEN__
         return "sab://control";
 #else
+        if (const char *env = std::getenv("GZ_RENDERING_EMBEDDED_BACKEND"))
+        {
+          if (env[0] != '\0')
+            return "inproc://" + DefaultSessionName();
+        }
         return "tcp/127.0.0.1:17447";
 #endif
       }
@@ -143,7 +149,8 @@ namespace gz
         public: bool Open(
             const std::string &_endpoint,
             bool /*_listenMode*/,
-            size_t /*_shmPoolBytes*/ = 64u * 1024u * 1024u)
+            size_t /*_shmPoolBytes*/ = 64u * 1024u * 1024u,
+            const gz_inproc_api_t * /*_inprocApi*/ = nullptr)
         {
           this->Close();
           if (!sab::EmSabControlInit())
@@ -189,6 +196,8 @@ namespace gz
           return this->open_.load(std::memory_order_acquire);
         }
         public: bool HasShm() const { return this->hasShm_; }
+        public: bool HasInProc() const { return false; }
+        public: bool HasZenoh() const { return false; }
         public: const std::string &Endpoint() const { return this->endpoint_; }
 
         public: class Publisher
@@ -416,12 +425,18 @@ namespace gz
         }
 #else  // !__EMSCRIPTEN__
         /// \brief Zero-copy reply sink passed to DirectQueryCallback.
-        /// Allows server queryables to serialize directly into a Zenoh SHM
-        /// buffer without allocating an intermediate heap vector.
+        /// Supports both Zenoh SHM replies and in-process `InProcBus` replies.
         public: class DirectReplySink
         {
+          public: bool IsInProc() const
+          {
+            return this->inprocReplyFn_ != nullptr;
+          }
+
           public: bool Send(const uint8_t *_data, size_t _len) const
           {
+            if (this->inprocReplyFn_)
+              return this->inprocReplyFn_(this->inprocReplyCtx_, _data, _len) != 0;
             if (!this->owner_ || !this->query_ || !this->replyKey_)
               return false;
             z_owned_bytes_t repBytes;
@@ -438,13 +453,23 @@ namespace gz
             return this->Send(_buf.data(), _buf.size());
           }
 
-          /// \brief Allocate a Zenoh SHM buffer of _exactBytes (falling back
-          /// to heap when SHM is unavailable or _exactBytes < 4096), invoke
-          /// _fillFn(dst, _exactBytes) directly in-place, and send the reply.
+          /// \brief Serialize directly into Zenoh SHM (on Zenoh) or a reusable
+          /// thread-local scratch buffer (on InProcBus) and emit the reply.
           public: bool SendDirect(
               size_t _exactBytes, const FillBufferFn &_fillFn) const
           {
-            if (!this->owner_ || !this->query_ || !this->replyKey_ || !_fillFn)
+            if (!_fillFn)
+              return false;
+            if (this->inprocReplyFn_)
+            {
+              thread_local std::vector<uint8_t> tlBuf;
+              tlBuf.resize(_exactBytes);
+              if (!_fillFn(tlBuf.data(), _exactBytes))
+                return false;
+              return this->inprocReplyFn_(
+                  this->inprocReplyCtx_, tlBuf.data(), _exactBytes) != 0;
+            }
+            if (!this->owner_ || !this->query_ || !this->replyKey_)
               return false;
             z_owned_bytes_t repBytes;
             if (!this->owner_->MakeBytesDirect(
@@ -458,8 +483,7 @@ namespace gz
                 this->query_, this->replyKey_, z_move(repBytes), &ropts) == Z_OK;
           }
 
-          /// \brief Zero-copy encode & reply for SensorBatchResult straight
-          /// into Zenoh shared memory.
+          /// \brief Zero-copy encode & reply for SensorBatchResult.
           public: bool SendSensorBatchResult(
               const SensorBatchResult &_res) const
           {
@@ -479,9 +503,17 @@ namespace gz
               const z_loaned_keyexpr_t *_replyKey)
             : owner_(_owner), query_(_query), replyKey_(_replyKey)
           {}
+          private: DirectReplySink(
+              void *_inprocReplyCtx,
+              gz_inproc_reply_fn_t _inprocReplyFn)
+            : inprocReplyCtx_(_inprocReplyCtx),
+              inprocReplyFn_(_inprocReplyFn)
+          {}
           private: RemoteTransport *owner_ = nullptr;
           private: z_loaned_query_t *query_ = nullptr;
           private: const z_loaned_keyexpr_t *replyKey_ = nullptr;
+          private: void *inprocReplyCtx_ = nullptr;
+          private: gz_inproc_reply_fn_t inprocReplyFn_ = nullptr;
         };
 
         public: using DirectQueryCallback =
@@ -494,63 +526,101 @@ namespace gz
         public: RemoteTransport(const RemoteTransport &) = delete;
         public: RemoteTransport &operator=(const RemoteTransport &) = delete;
 
-        /// \brief Open a Zenoh peer session listening on or connecting to
-        /// _endpoint (e.g. "tcp/127.0.0.1:17447").
+        /// \brief Open a transport on:
+        ///  - Pure Zenoh:  "tcp/127.0.0.1:17447" (or "" for default peer)
+        ///  - Pure InProc: "inproc://<bus>" (zero sockets / zero Zenoh session)
+        ///  - Dual-Homed:  "inproc://<bus>+<zenoh_ep>" (registers on BOTH
+        ///                 InProcBus and Zenoh simultaneously!)
         public: bool Open(
             const std::string &_endpoint,
             bool _listenMode,
-            size_t _shmPoolBytes = 64u * 1024u * 1024u)
+            size_t _shmPoolBytes = 64u * 1024u * 1024u,
+            const gz_inproc_api_t *_inprocApi = nullptr)
         {
           this->Close();
 
-          z_owned_config_t cfg;
-          z_config_default(&cfg);
-          zc_config_insert_json5(z_loan_mut(cfg), "mode", "\"peer\"");
-          zc_config_insert_json5(
-              z_loan_mut(cfg), "scouting/multicast/enabled", "false");
-          zc_config_insert_json5(
-              z_loan_mut(cfg), "transport/shared_memory/enabled", "true");
+          const ParsedEndpoint parsed = ParseInProcEndpoint(_endpoint);
+          const bool wantInProc = parsed.has_inproc;
+          const bool wantZenoh = parsed.has_zenoh || !wantInProc;
 
-          if (!_endpoint.empty())
+          if (wantInProc)
           {
-            const std::string epJson = "[\"" + _endpoint + "\"]";
-            if (_listenMode)
+            const gz_inproc_api_t *api = ResolveInProcApi(_inprocApi);
+            if (!api || !api->publish || !api->subscribe || !api->unsubscribe ||
+                !api->declare_queryable || !api->undeclare_queryable ||
+                !api->query)
             {
-              zc_config_insert_json5(
-                  z_loan_mut(cfg), "listen/endpoints", epJson.c_str());
+              std::cerr << "[gz-rendering-remote] InProcBus API unavailable for "
+                        << _endpoint << std::endl;
+              return false;
             }
-            else
-            {
-              zc_config_insert_json5(
-                  z_loan_mut(cfg), "connect/endpoints", epJson.c_str());
-            }
+            this->inprocApi_ = api;
+            this->inprocBus_ = parsed.inproc_bus;
+            this->hasInProc_ = true;
           }
 
-          if (z_open(&this->session_, z_move(cfg), nullptr) < 0)
+          if (wantZenoh)
           {
-            std::cerr << "[gz-rendering-remote] Failed to open Zenoh session on "
-                      << _endpoint << std::endl;
-            return false;
-          }
-          this->open_.store(true, std::memory_order_release);
-          this->endpoint_ = _endpoint;
+            z_owned_config_t cfg;
+            z_config_default(&cfg);
+            zc_config_insert_json5(z_loan_mut(cfg), "mode", "\"peer\"");
+            zc_config_insert_json5(
+                z_loan_mut(cfg), "scouting/multicast/enabled", "false");
+            zc_config_insert_json5(
+                z_loan_mut(cfg), "transport/shared_memory/enabled", "true");
 
-          if (_shmPoolBytes > 0)
-          {
-            z_alloc_alignment_t align = {3};  // 8-byte alignment
-            if (z_memory_layout_new(&this->shmLayout_, _shmPoolBytes, align) == Z_OK)
+            if (!parsed.zenoh_endpoint.empty())
             {
-              if (z_posix_shm_provider_with_layout_new(
-                      &this->shmProvider_, z_loan(this->shmLayout_)) == Z_OK)
+              const std::string epJson = "[\"" + parsed.zenoh_endpoint + "\"]";
+              if (_listenMode)
               {
-                this->hasShm_ = true;
+                zc_config_insert_json5(
+                    z_loan_mut(cfg), "listen/endpoints", epJson.c_str());
               }
               else
               {
-                z_drop(z_move(this->shmLayout_));
+                zc_config_insert_json5(
+                    z_loan_mut(cfg), "connect/endpoints", epJson.c_str());
+              }
+            }
+
+            if (z_open(&this->session_, z_move(cfg), nullptr) < 0)
+            {
+              std::cerr << "[gz-rendering-remote] Failed to open Zenoh session on "
+                        << _endpoint << std::endl;
+              this->hasInProc_ = false;
+              this->inprocBus_.clear();
+              this->inprocApi_ = nullptr;
+              return false;
+            }
+            this->hasZenoh_ = true;
+
+            if (_shmPoolBytes > 0)
+            {
+              z_alloc_alignment_t align = {3};  // 8-byte alignment
+              if (z_memory_layout_new(&this->shmLayout_, _shmPoolBytes, align) == Z_OK)
+              {
+                if (z_posix_shm_provider_with_layout_new(
+                        &this->shmProvider_, z_loan(this->shmLayout_)) == Z_OK)
+                {
+                  this->hasZenohShm_ = true;
+                  this->hasShm_ = true;
+                }
+                else
+                {
+                  z_drop(z_move(this->shmLayout_));
+                }
               }
             }
           }
+          else
+          {
+            // Pure in-process mode has zero-copy memory without Zenoh SHM.
+            this->hasShm_ = true;
+          }
+
+          this->endpoint_ = _endpoint;
+          this->open_.store(true, std::memory_order_release);
           return true;
         }
 
@@ -559,10 +629,18 @@ namespace gz
           if (!this->open_.exchange(false, std::memory_order_acq_rel))
             return;
           {
-            std::lock_guard<std::mutex> lk(this->queryableMtx_);
-            for (auto &q : this->queryables_)
-              z_drop(z_move(q->handle));
-            this->queryables_.clear();
+            std::vector<std::unique_ptr<QueryableState>> oldQueryables;
+            {
+              std::lock_guard<std::mutex> lk(this->queryableMtx_);
+              oldQueryables.swap(this->queryables_);
+            }
+            for (auto &q : oldQueryables)
+            {
+              if (q->inprocId != 0u && this->inprocApi_)
+                this->inprocApi_->undeclare_queryable(q->inprocId);
+              if (q->hasZenohHandle)
+                z_drop(z_move(q->handle));
+            }
           }
           {
             std::vector<std::shared_ptr<SubState>> oldSubs;
@@ -573,29 +651,49 @@ namespace gz
               oldSubs.swap(this->subs_);
             }
             for (auto &sub : oldSubs)
-              z_drop(z_move(sub->handle));
+            {
+              if (sub->inprocId != 0u && this->inprocApi_)
+                this->inprocApi_->unsubscribe(sub->inprocId);
+              if (sub->hasZenohHandle)
+                z_drop(z_move(sub->handle));
+            }
           }
           {
-            std::lock_guard<std::mutex> lk(this->pubMtx_);
-            for (auto &pub : this->pubs_)
+            std::vector<std::shared_ptr<Publisher>> oldPubs;
+            {
+              std::lock_guard<std::mutex> lk(this->pubMtx_);
+              oldPubs.swap(this->pubs_);
+            }
+            for (auto &pub : oldPubs)
             {
               std::lock_guard<std::mutex> plk(pub->mtx_);
               if (!pub->closed_)
               {
                 pub->closed_ = true;
                 pub->owner_ = nullptr;
-                z_drop(z_move(pub->handle_));
+                pub->inprocApi_ = nullptr;
+                if (pub->hasZenoh_)
+                  z_drop(z_move(pub->handle_));
+                pub->hasZenoh_ = false;
+                pub->hasInProc_ = false;
               }
             }
-            this->pubs_.clear();
           }
-          if (this->hasShm_)
+          if (this->hasZenohShm_)
           {
             z_drop(z_move(this->shmProvider_));
             z_drop(z_move(this->shmLayout_));
-            this->hasShm_ = false;
+            this->hasZenohShm_ = false;
           }
-          z_drop(z_move(this->session_));
+          if (this->hasZenoh_)
+          {
+            z_drop(z_move(this->session_));
+            this->hasZenoh_ = false;
+          }
+          this->hasShm_ = false;
+          this->hasInProc_ = false;
+          this->inprocBus_.clear();
+          this->inprocApi_ = nullptr;
         }
 
         public: bool IsOpen() const
@@ -603,6 +701,16 @@ namespace gz
           return this->open_.load(std::memory_order_acquire);
         }
         public: bool HasShm() const { return this->hasShm_; }
+        public: bool HasInProc() const { return this->hasInProc_; }
+        public: bool HasZenoh() const { return this->hasZenoh_; }
+        public: const std::string &InProcBusName() const
+        {
+          return this->inprocBus_;
+        }
+        public: const gz_inproc_api_t *InProcApi() const
+        {
+          return this->inprocApi_;
+        }
         public: const std::string &Endpoint() const { return this->endpoint_; }
 
         public: class Publisher
@@ -610,16 +718,46 @@ namespace gz
           public: bool Publish(
               const uint8_t *_data, size_t _len, bool _preferShm = true)
           {
-            std::lock_guard<std::mutex> lk(this->mtx_);
-            if (this->closed_ || !this->owner_ ||
-                !this->owner_->open_.load(std::memory_order_acquire))
+            const gz_inproc_api_t *ipApi = nullptr;
+            std::string ipBus;
+            std::string ipKey;
+            bool doInProc = false;
+            bool zenohOk = false;
+            bool hasZenoh = false;
             {
-              return false;
+              std::lock_guard<std::mutex> lk(this->mtx_);
+              if (this->closed_ || !this->owner_ ||
+                  !this->owner_->open_.load(std::memory_order_acquire))
+              {
+                return false;
+              }
+              if (this->hasInProc_ && this->inprocApi_)
+              {
+                doInProc = true;
+                ipApi = this->inprocApi_;
+                ipBus = this->inprocBus_;
+                ipKey = this->keyExpr_;
+              }
+              hasZenoh = this->hasZenoh_;
+              if (hasZenoh)
+              {
+                z_owned_bytes_t payload;
+                this->owner_->MakeBytes(_data, _len, _preferShm, &payload);
+                zenohOk = (z_publisher_put(
+                    z_loan(this->handle_), z_move(payload), nullptr) == Z_OK);
+              }
             }
-            z_owned_bytes_t payload;
-            this->owner_->MakeBytes(_data, _len, _preferShm, &payload);
-            return z_publisher_put(
-                z_loan(this->handle_), z_move(payload), nullptr) == Z_OK;
+            // Invoke InProc subscribers outside pub->mtx_ to prevent any
+            // lock-order inversion if a subscriber re-entrantly publishes.
+            bool inprocOk = false;
+            if (doInProc && ipApi)
+            {
+              inprocOk = (ipApi->publish(
+                  ipBus.c_str(), ipKey.c_str(), _data, _len) != 0);
+            }
+            if (doInProc && hasZenoh)
+              return inprocOk && zenohOk;
+            return doInProc ? inprocOk : zenohOk;
           }
 
           public: bool Publish(
@@ -631,42 +769,60 @@ namespace gz
           private: friend class RemoteTransport;
           private: std::mutex mtx_;
           private: bool closed_ = false;
+          private: bool hasInProc_ = false;
+          private: bool hasZenoh_ = false;
+          private: std::string inprocBus_;
+          private: std::string keyExpr_;
+          private: const gz_inproc_api_t *inprocApi_ = nullptr;
           private: RemoteTransport *owner_ = nullptr;
           private: z_owned_publisher_t handle_{};
         };
 
-        /// \brief Declare a Zenoh publisher. Defaults to
-        /// Z_CONGESTION_CONTROL_BLOCK for reliable delta delivery.
+        /// \brief Declare a publisher (InProcBus, Zenoh, or dual-homed).
+        /// Defaults to Z_CONGESTION_CONTROL_BLOCK for reliable delta delivery.
         public: std::shared_ptr<Publisher> DeclarePublisher(
             const std::string &_keyExpr,
             bool _blockOnCongestion = true)
         {
-          if (!this->IsOpen())
+          if (!this->IsOpen() || _keyExpr.empty())
             return nullptr;
           auto pub = std::make_shared<Publisher>();
           pub->owner_ = this;
+          pub->keyExpr_ = _keyExpr;
 
-          z_view_keyexpr_t ke;
-          if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
+          if (this->hasInProc_ && this->inprocApi_)
           {
-            std::cerr << "[gz-rendering-remote] Invalid publisher keyexpr: "
-                      << _keyExpr << std::endl;
-            return nullptr;
+            pub->hasInProc_ = true;
+            pub->inprocBus_ = this->inprocBus_;
+            pub->inprocApi_ = this->inprocApi_;
           }
 
-          z_publisher_options_t opts;
-          z_publisher_options_default(&opts);
-          opts.congestion_control = _blockOnCongestion
-              ? Z_CONGESTION_CONTROL_BLOCK
-              : Z_CONGESTION_CONTROL_DROP;
-
-          if (z_declare_publisher(
-                  z_loan(this->session_), &pub->handle_, z_loan(ke), &opts) < 0)
+          if (this->hasZenoh_)
           {
-            std::cerr << "[gz-rendering-remote] Failed to declare publisher: "
-                      << _keyExpr << std::endl;
-            return nullptr;
+            z_view_keyexpr_t ke;
+            if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
+            {
+              std::cerr << "[gz-rendering-remote] Invalid publisher keyexpr: "
+                        << _keyExpr << std::endl;
+              return nullptr;
+            }
+
+            z_publisher_options_t opts;
+            z_publisher_options_default(&opts);
+            opts.congestion_control = _blockOnCongestion
+                ? Z_CONGESTION_CONTROL_BLOCK
+                : Z_CONGESTION_CONTROL_DROP;
+
+            if (z_declare_publisher(
+                    z_loan(this->session_), &pub->handle_, z_loan(ke), &opts) < 0)
+            {
+              std::cerr << "[gz-rendering-remote] Failed to declare publisher: "
+                        << _keyExpr << std::endl;
+              return nullptr;
+            }
+            pub->hasZenoh_ = true;
           }
+
           std::lock_guard<std::mutex> lk(this->pubMtx_);
           this->pubs_.push_back(pub);
           return pub;
@@ -678,39 +834,57 @@ namespace gz
           return this->DeclareSubscriberWithId(_keyExpr, std::move(_cb)) != 0u;
         }
 
-        /// \brief Declare a Zenoh subscriber and return a non-zero ID that can
-        /// be passed to UndeclareSubscriber() for deterministic teardown.
+        /// \brief Declare a subscriber (InProcBus, Zenoh, or dual-homed) and
+        /// return a non-zero ID for deterministic teardown.
         public: uint64_t DeclareSubscriberWithId(
             const std::string &_keyExpr, SampleCallback _cb)
         {
-          if (!this->IsOpen())
+          if (!this->IsOpen() || _keyExpr.empty())
             return 0u;
-
-          z_view_keyexpr_t ke;
-          if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
-          {
-            std::cerr << "[gz-rendering-remote] Invalid subscriber keyexpr: "
-                      << _keyExpr << std::endl;
-            return 0u;
-          }
 
           auto sub = std::make_shared<SubState>();
           sub->id = this->nextSubId_.fetch_add(1u, std::memory_order_relaxed);
           sub->cb = std::move(_cb);
 
-          auto *ctx = new std::shared_ptr<SubState>(sub);
-          z_owned_closure_sample_t closure;
-          z_closure(&closure, &RemoteTransport::OnSampleTrampoline,
-                    &RemoteTransport::OnSubDropTrampoline, ctx);
-
-          if (z_declare_subscriber(
-                  z_loan(this->session_), &sub->handle, z_loan(ke),
-                  z_move(closure), nullptr) < 0)
+          if (this->hasZenoh_)
           {
-            std::cerr << "[gz-rendering-remote] Failed to declare subscriber: "
-                      << _keyExpr << std::endl;
-            return 0u;
+            z_view_keyexpr_t ke;
+            if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
+            {
+              std::cerr << "[gz-rendering-remote] Invalid subscriber keyexpr: "
+                        << _keyExpr << std::endl;
+              return 0u;
+            }
+
+            auto *ctx = new std::shared_ptr<SubState>(sub);
+            z_owned_closure_sample_t closure;
+            z_closure(&closure, &RemoteTransport::OnSampleTrampoline,
+                      &RemoteTransport::OnSubDropTrampoline, ctx);
+
+            if (z_declare_subscriber(
+                    z_loan(this->session_), &sub->handle, z_loan(ke),
+                    z_move(closure), nullptr) < 0)
+            {
+              std::cerr << "[gz-rendering-remote] Failed to declare subscriber: "
+                        << _keyExpr << std::endl;
+              return 0u;
+            }
+            sub->hasZenohHandle = true;
           }
+
+          if (this->hasInProc_ && this->inprocApi_)
+          {
+            sub->inprocId = this->inprocApi_->subscribe(
+                this->inprocBus_.c_str(), _keyExpr.c_str(),
+                &RemoteTransport::OnInProcSampleTrampoline, sub.get());
+            if (sub->inprocId == 0u)
+            {
+              if (sub->hasZenohHandle)
+                z_drop(z_move(sub->handle));
+              return 0u;
+            }
+          }
+
           std::lock_guard<std::mutex> lk(this->subMtx_);
           this->subs_.push_back(sub);
           return sub->id;
@@ -736,10 +910,15 @@ namespace gz
             }
           }
           if (victim)
-            z_drop(z_move(victim->handle));
+          {
+            if (victim->inprocId != 0u && this->inprocApi_)
+              this->inprocApi_->unsubscribe(victim->inprocId);
+            if (victim->hasZenohHandle)
+              z_drop(z_move(victim->handle));
+          }
         }
 
-        /// \brief Register a single-reply Zenoh Queryable handler.
+        /// \brief Register a single-reply Queryable handler.
         public: bool DeclareQueryable(
             const std::string &_keyExpr, QueryCallback _cb)
         {
@@ -757,88 +936,36 @@ namespace gz
               });
         }
 
-        /// \brief Register a multi-reply Zenoh Queryable handler (e.g. chunked
-        /// SnapshotQueryable).
+        /// \brief Register a multi-reply Queryable handler (e.g. chunked
+        /// SnapshotQueryable) on InProcBus, Zenoh, or both (dual-homed).
         public: bool DeclareMultiReplyQueryable(
             const std::string &_keyExpr, MultiReplyQueryCallback _cb)
         {
-          if (!this->IsOpen())
+          if (!this->IsOpen() || _keyExpr.empty())
             return false;
           auto state = std::make_unique<QueryableState>();
           state->owner = this;
           state->keyExpr = _keyExpr;
           state->multiCb = std::move(_cb);
-
-          z_owned_closure_query_t closure;
-          z_closure(&closure, &RemoteTransport::OnQueryTrampoline,
-                    nullptr, state.get());
-
-          z_view_keyexpr_t ke;
-          if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
-          {
-            std::cerr << "[gz-rendering-remote] Invalid queryable keyexpr: "
-                      << _keyExpr << std::endl;
-            return false;
-          }
-          z_queryable_options_t opts;
-          z_queryable_options_default(&opts);
-          opts.complete = true;
-
-          if (z_declare_queryable(
-                  z_loan(this->session_), &state->handle, z_loan(ke),
-                  z_move(closure), &opts) < 0)
-          {
-            std::cerr << "[gz-rendering-remote] Failed to declare queryable: "
-                      << _keyExpr << std::endl;
-            return false;
-          }
-          std::lock_guard<std::mutex> lk(this->queryableMtx_);
-          this->queryables_.push_back(std::move(state));
-          return true;
+          return this->RegisterQueryableState(std::move(state));
         }
 
-        /// \brief Register a zero-copy Zenoh Queryable handler that writes
-        /// replies directly into Zenoh SHM via DirectReplySink.
+        /// \brief Register a zero-copy Queryable handler via DirectReplySink
+        /// on InProcBus, Zenoh, or both (dual-homed).
         public: bool DeclareDirectQueryable(
             const std::string &_keyExpr, DirectQueryCallback _cb)
         {
-          if (!this->IsOpen())
+          if (!this->IsOpen() || _keyExpr.empty())
             return false;
           auto state = std::make_unique<QueryableState>();
           state->owner = this;
           state->keyExpr = _keyExpr;
           state->directCb = std::move(_cb);
-
-          z_owned_closure_query_t closure;
-          z_closure(&closure, &RemoteTransport::OnQueryTrampoline,
-                    nullptr, state.get());
-
-          z_view_keyexpr_t ke;
-          if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
-          {
-            std::cerr << "[gz-rendering-remote] Invalid queryable keyexpr: "
-                      << _keyExpr << std::endl;
-            return false;
-          }
-          z_queryable_options_t opts;
-          z_queryable_options_default(&opts);
-          opts.complete = true;
-
-          if (z_declare_queryable(
-                  z_loan(this->session_), &state->handle, z_loan(ke),
-                  z_move(closure), &opts) < 0)
-          {
-            std::cerr << "[gz-rendering-remote] Failed to declare queryable: "
-                      << _keyExpr << std::endl;
-            return false;
-          }
-          std::lock_guard<std::mutex> lk(this->queryableMtx_);
-          this->queryables_.push_back(std::move(state));
-          return true;
+          return this->RegisterQueryableState(std::move(state));
         }
 
-        /// \brief Synchronous Zenoh z_get invoking _onReply directly on the
-        /// loaned SHM buffer (zero intermediate copy/allocation) or slice view.
+        /// \brief Synchronous RPC query invoking _onReply directly on the
+        /// in-process buffer or loaned Zenoh SHM/slice view.
         public: bool QueryDirect(
             const std::string &_keyExpr,
             const uint8_t *_reqData,
@@ -847,6 +974,29 @@ namespace gz
             uint64_t _timeoutMs = 10000)
         {
           if (!this->IsOpen() || !_onReply)
+            return false;
+
+          if (this->hasInProc_ && this->inprocApi_)
+          {
+            struct InProcReplyCtx
+            {
+              const ReplyViewCallback *on_reply = nullptr;
+            };
+            InProcReplyCtx ctx{&_onReply};
+            auto replyTrampoline = [](
+                const uint8_t *_data, size_t _len, void *_ud) -> int
+            {
+              auto *c = static_cast<InProcReplyCtx *>(_ud);
+              return (c && c->on_reply && (*c->on_reply)(_data, _len, true))
+                  ? 1 : 0;
+            };
+            return this->inprocApi_->query(
+                this->inprocBus_.c_str(), _keyExpr.c_str(),
+                _reqData, _reqLen, _timeoutMs,
+                replyTrampoline, &ctx) != 0;
+          }
+
+          if (!this->hasZenoh_)
             return false;
 
           z_view_keyexpr_t ke;
@@ -1149,13 +1299,85 @@ namespace gz
                      pendingReplies_;
         private: std::vector<uint8_t> replyScratch_;
 #else  // !__EMSCRIPTEN__
+        private: struct SubState
+        {
+          uint64_t id = 0;
+          std::atomic<bool> active{true};
+          bool hasZenohHandle = false;
+          z_owned_subscriber_t handle{};
+          uint64_t inprocId = 0;
+          SampleCallback cb;
+        };
+
+        private: struct QueryableState
+        {
+          RemoteTransport *owner = nullptr;
+          std::string keyExpr;
+          bool hasZenohHandle = false;
+          z_owned_queryable_t handle{};
+          uint64_t inprocId = 0;
+          MultiReplyQueryCallback multiCb;
+          DirectQueryCallback directCb;
+        };
+
+        private: bool RegisterQueryableState(
+            std::unique_ptr<QueryableState> _state)
+        {
+          if (!_state)
+            return false;
+          if (this->hasZenoh_)
+          {
+            z_owned_closure_query_t closure;
+            z_closure(&closure, &RemoteTransport::OnQueryTrampoline,
+                      nullptr, _state.get());
+
+            z_view_keyexpr_t ke;
+            if (z_view_keyexpr_from_str(&ke, _state->keyExpr.c_str()) < 0)
+            {
+              std::cerr << "[gz-rendering-remote] Invalid queryable keyexpr: "
+                        << _state->keyExpr << std::endl;
+              return false;
+            }
+            z_queryable_options_t opts;
+            z_queryable_options_default(&opts);
+            opts.complete = true;
+
+            if (z_declare_queryable(
+                    z_loan(this->session_), &_state->handle, z_loan(ke),
+                    z_move(closure), &opts) < 0)
+            {
+              std::cerr << "[gz-rendering-remote] Failed to declare queryable: "
+                        << _state->keyExpr << std::endl;
+              return false;
+            }
+            _state->hasZenohHandle = true;
+          }
+
+          if (this->hasInProc_ && this->inprocApi_)
+          {
+            _state->inprocId = this->inprocApi_->declare_queryable(
+                this->inprocBus_.c_str(), _state->keyExpr.c_str(),
+                &RemoteTransport::OnInProcQueryTrampoline, _state.get());
+            if (_state->inprocId == 0u)
+            {
+              if (_state->hasZenohHandle)
+                z_drop(z_move(_state->handle));
+              return false;
+            }
+          }
+
+          std::lock_guard<std::mutex> lk(this->queryableMtx_);
+          this->queryables_.push_back(std::move(_state));
+          return true;
+        }
+
         private: void MakeBytes(
             const uint8_t *_data, size_t _len, bool _preferShm,
             z_owned_bytes_t *_out)
         {
           z_buf_layout_alloc_result_t res;
           bool gotShm = false;
-          if (_preferShm && this->hasShm_ && _len >= 4096u)
+          if (_preferShm && this->hasZenohShm_ && _len >= 4096u)
           {
             std::lock_guard<std::mutex> lk(this->shmMtx_);
             z_shm_provider_alloc_gc_defrag(
@@ -1177,7 +1399,7 @@ namespace gz
         {
           z_buf_layout_alloc_result_t res;
           bool gotShm = false;
-          if (_preferShm && this->hasShm_ && _len >= 4096u)
+          if (_preferShm && this->hasZenohShm_ && _len >= 4096u)
           {
             std::lock_guard<std::mutex> lk(this->shmMtx_);
             z_shm_provider_alloc_gc_defrag(
@@ -1202,22 +1424,47 @@ namespace gz
           return true;
         }
 
-        private: struct SubState
+        private: static void OnInProcSampleTrampoline(
+            const uint8_t *_data, size_t _len, void *_ctx)
         {
-          uint64_t id = 0;
-          std::atomic<bool> active{true};
-          z_owned_subscriber_t handle{};
-          SampleCallback cb;
-        };
+          auto *state = static_cast<SubState *>(_ctx);
+          if (!state || !state->active.load(std::memory_order_acquire) ||
+              !state->cb)
+          {
+            return;
+          }
+          state->cb(_data, _len, true);
+        }
 
-        private: struct QueryableState
+        private: static void OnInProcQueryTrampoline(
+            const uint8_t *_reqData,
+            size_t _reqLen,
+            uint64_t /*_timeoutMs*/,
+            void *_replyCtx,
+            gz_inproc_reply_fn_t _replyFn,
+            void *_ctx)
         {
-          RemoteTransport *owner = nullptr;
-          std::string keyExpr;
-          z_owned_queryable_t handle{};
-          MultiReplyQueryCallback multiCb;
-          DirectQueryCallback directCb;
-        };
+          auto *state = static_cast<QueryableState *>(_ctx);
+          if (!state || !state->owner || !_replyFn ||
+              (!state->multiCb && !state->directCb))
+          {
+            return;
+          }
+          if (state->directCb)
+          {
+            DirectReplySink sink(_replyCtx, _replyFn);
+            state->directCb(_reqData, _reqLen, sink);
+          }
+          else if (state->multiCb)
+          {
+            auto sendReply = [_replyCtx, _replyFn](
+                                 const std::vector<uint8_t> &_rep)
+            {
+              _replyFn(_replyCtx, _rep.data(), _rep.size());
+            };
+            state->multiCb(_reqData, _reqLen, sendReply);
+          }
+        }
 
         private: static void OnSubDropTrampoline(void *_ctx)
         {
@@ -1306,7 +1553,12 @@ namespace gz
 
         private: std::atomic<bool> open_{false};
         private: bool hasShm_ = false;
+        private: bool hasZenohShm_ = false;
+        private: bool hasInProc_ = false;
+        private: bool hasZenoh_ = false;
         private: std::string endpoint_;
+        private: std::string inprocBus_;
+        private: const gz_inproc_api_t *inprocApi_ = nullptr;
         private: z_owned_session_t session_{};
         private: z_owned_memory_layout_t shmLayout_{};
         private: z_owned_shm_provider_t shmProvider_{};
