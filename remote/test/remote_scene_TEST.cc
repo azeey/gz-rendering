@@ -17,12 +17,18 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <set>
 #include <string>
+
+#include <gz/common/Mesh.hh>
+#include <gz/common/SubMesh.hh>
 
 #include "gz/rendering/GraphicsAPI.hh"
 #include "gz/rendering/Grid.hh"
 #include "gz/rendering/GizmoVisual.hh"
 #include "gz/rendering/Material.hh"
+#include "gz/rendering/Mesh.hh"
+#include "gz/rendering/MeshDescriptor.hh"
 #include "gz/rendering/WireBox.hh"
 #include "gz/rendering/remote/RemoteLight.hh"
 #include "gz/rendering/remote/RemoteMaterial.hh"
@@ -243,6 +249,45 @@ TEST(RemoteSceneTest, ShadowGraphReadsAndDirtyBatching)
   EXPECT_EQ(20u, rtLidar->SemanticIds()[1]);
   ASSERT_EQ(3u, rtLidar->ReturnIndices().size());
   EXPECT_EQ(1u, rtLidar->ReturnIndices()[1]);
+
+  // Duplicate & empty submesh names (e.g. multi-primitive glTF meshes such as
+  // CommercialRefrigerator.glb's 3-primitive "ChampagneBottles") must all be
+  // added without BaseStorage duplicate-name errors.
+  common::Mesh dupMesh;
+  dupMesh.SetName("test_multi_primitive_mesh");
+  auto addTriSubMesh = [&dupMesh](const std::string &_name)
+  {
+    common::SubMesh sm;
+    sm.SetName(_name);
+    sm.AddVertex(0.0, 0.0, 0.0);
+    sm.AddVertex(1.0, 0.0, 0.0);
+    sm.AddVertex(0.0, 1.0, 0.0);
+    sm.AddIndex(0);
+    sm.AddIndex(1);
+    sm.AddIndex(2);
+    dupMesh.AddSubMesh(sm);
+  };
+  addTriSubMesh("ChampagneBottles");
+  addTriSubMesh("ChampagneBottles");
+  addTriSubMesh("ChampagneBottles");
+  addTriSubMesh("");
+  addTriSubMesh("");
+
+  MeshDescriptor dupDesc;
+  dupDesc.mesh = &dupMesh;
+  auto remoteDupMesh = scene->CreateMesh(dupDesc);
+  ASSERT_NE(nullptr, remoteDupMesh);
+  ASSERT_EQ(5u, remoteDupMesh->SubMeshCount());
+  EXPECT_TRUE(remoteDupMesh->HasSubMeshName("ChampagneBottles"));
+  std::set<std::string> uniqueSubMeshNames;
+  for (unsigned int i = 0; i < remoteDupMesh->SubMeshCount(); ++i)
+  {
+    auto sm = remoteDupMesh->SubMeshByIndex(i);
+    ASSERT_NE(nullptr, sm);
+    EXPECT_FALSE(sm->Name().empty());
+    EXPECT_TRUE(uniqueSubMeshNames.insert(sm->Name()).second);
+  }
+  EXPECT_EQ(5u, uniqueSubMeshNames.size());
 
   eng->Destroy();
 }

@@ -109,6 +109,11 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
         e.aabb_min = {1.5, -0.5, -0.5};
         e.aabb_max = {2.5, 0.5, 0.5};
         rep.entries.push_back(e);
+        remote::SceneMetaEntry e2 = e;
+        e2.entity_id = 1002;
+        e2.visual_id = 5002;
+        e2.world_pose.px = 4.0;
+        rep.entries.push_back(e2);
         _rep = remote::Encode(rep);
         return true;
       }));
@@ -293,14 +298,19 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
   EXPECT_TRUE(sceneIface->IsOverlayClient());
   EXPECT_EQ("gui/7", sceneIface->NamespacePrefix());
 
-  // 1. Sync SceneMeta mirror
+  // 1. Sync SceneMeta mirror (including duplicate-name disambiguation)
   std::vector<remote::RemoteEntityMeta> metas;
   ASSERT_TRUE(sceneIface->SyncSceneMeta(metas));
-  ASSERT_EQ(1u, metas.size());
+  ASSERT_EQ(2u, metas.size());
   EXPECT_EQ(1001u, metas[0].entity_id);
+  EXPECT_EQ(1002u, metas[1].entity_id);
+  EXPECT_EQ(2u, scene->VisualCount());
   auto mirroredVis = scene->VisualByName("world_box");
   ASSERT_NE(nullptr, mirroredVis);
   EXPECT_EQ(1001u, std::get<uint64_t>(mirroredVis->UserData("gazebo-entity")));
+  auto mirroredVis2 = scene->VisualByName("world_box_5002");
+  ASSERT_NE(nullptr, mirroredVis2);
+  EXPECT_EQ(1002u, std::get<uint64_t>(mirroredVis2->UserData("gazebo-entity")));
 
   // 2. Viewport camera + SHM ring
   auto vpCam = scene->CreateCamera("gui_cam");
@@ -510,6 +520,7 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
   depthCam.reset();
   lidar.reset();
   mirroredVis.reset();
+  mirroredVis2.reset();
   hitVis.reset();
   rayQuery.reset();
   sceneIface.reset();

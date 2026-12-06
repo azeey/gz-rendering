@@ -799,8 +799,16 @@ bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
       vis->SetRemoteVisualId(e.visual_id);
       vis->SetRemoteEntityId(e.entity_id);
       const unsigned int localId = this->CreateObjectId();
-      const std::string localName =
+      std::string localName =
           e.name.empty() ? ("mirror_" + std::to_string(e.visual_id)) : e.name;
+      if (this->HasVisualName(localName))
+      {
+        const std::string base = localName + "_" + std::to_string(e.visual_id);
+        localName = base;
+        unsigned int suffix = 1u;
+        while (this->HasVisualName(localName))
+          localName = base + "_" + std::to_string(suffix++);
+      }
       this->InitObject(vis, localId, localName);
       if (e.entity_id != 0)
         vis->SetUserData("gazebo-entity", e.entity_id);

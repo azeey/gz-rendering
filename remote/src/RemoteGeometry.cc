@@ -253,6 +253,9 @@ void RemoteMesh::LoadFromDescriptor(const MeshDescriptor &_desc)
   }
 
   // Extract local AABB & submesh table from common::Mesh if available
+  if (this->subMeshes)
+    this->subMeshes->RemoveAll();
+
   const common::Mesh *cmesh = this->meshDescriptor.mesh;
   if (!cmesh && !this->meshDescriptor.meshName.empty())
   {
@@ -276,8 +279,23 @@ void RemoteMesh::LoadFromDescriptor(const MeshDescriptor &_desc)
       }
       auto rsm = RemoteSubMeshPtr(new RemoteSubMesh());
       rsm->scene = this->scene;
-      rsm->id = i + 1;
-      rsm->name = sm->Name();
+      rsm->id = i;
+      // Multi-primitive glTF/Collada meshes often share one name across
+      // multiple common::SubMeshes (or leave submesh names empty). Ensure
+      // BaseStore names are unique while keeping the first occurrence intact.
+      std::string rsmName = sm->Name();
+      if (rsmName.empty())
+        rsmName = "SubMesh(" + std::to_string(i) + ")";
+      if (this->subMeshes && this->subMeshes->ContainsName(rsmName))
+      {
+        const std::string base = rsmName;
+        unsigned int suffix = i;
+        do
+        {
+          rsmName = base + "(" + std::to_string(suffix++) + ")";
+        } while (this->subMeshes->ContainsName(rsmName));
+      }
+      rsm->name = std::move(rsmName);
       if (this->subMeshes)
         this->subMeshes->Add(rsm);
     }
