@@ -71,6 +71,12 @@ namespace gz
       public: virtual void ApplyBatchResult(
                   const remote::SensorResultItem &_result);
 
+      /// \brief Zero-copy overload taking a mutable SensorResultItem so the
+      /// sensor can swap internal buffers in O(1) and return prior capacity
+      /// to the caller's reusable SensorBatchResult.
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result);
+
       /// \brief True if a pre-fetched batch result is waiting to be consumed.
       public: bool HasPendingBatchResult() const
       {
@@ -140,6 +146,8 @@ namespace gz
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
       public: virtual void ApplyBatchResult(
                   const remote::SensorResultItem &_result) override;
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result) override;
       public: virtual bool IsRemoteViewportCamera() const override
       {
         return this->viewportEnabled;
@@ -237,13 +245,21 @@ namespace gz
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
       public: virtual void ApplyBatchResult(
                   const remote::SensorResultItem &_result) override;
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result) override;
 
       protected: virtual RenderTargetPtr RenderTarget() const override;
+
+      private: void SynthesizeRgbPointCloud(uint32_t _w, uint32_t _h);
 
       private: RemoteRenderTexturePtr depthTexture;
       private: std::vector<float> depthImage;
       private: std::vector<float> rgbPointCloud;  // PF_FLOAT32_RGBA (4 floats/px)
-      private: std::vector<uint8_t> cachedRgb;
+      private: uint32_t lutWidth = 0;
+      private: uint32_t lutHeight = 0;
+      private: double lutHfov = -1.0;
+      private: std::vector<float> tanYawLut;
+      private: std::vector<float> tanPitchLut;
       private: bool pendingBatchHasRgb = false;
       private: common::EventT<void(const float *, unsigned int, unsigned int,
                    unsigned int, const std::string &)> newDepthFrame;
@@ -319,6 +335,8 @@ namespace gz
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
       public: virtual void ApplyBatchResult(
                   const remote::SensorResultItem &_result) override;
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result) override;
 
       private: RemoteRenderTexturePtr renderTexture;
       private: std::vector<float> scanBuffer;  // 3 floats/ray: [range, intensity, 0]
@@ -355,6 +373,8 @@ namespace gz
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
       public: virtual void ApplyBatchResult(
                   const remote::SensorResultItem &_result) override;
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result) override;
 
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
@@ -391,6 +411,8 @@ namespace gz
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
       public: virtual void ApplyBatchResult(
                   const remote::SensorResultItem &_result) override;
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result) override;
 
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
@@ -421,6 +443,8 @@ namespace gz
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
       public: virtual void ApplyBatchResult(
                   const remote::SensorResultItem &_result) override;
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result) override;
 
       protected: virtual RenderTargetPtr RenderTarget() const override;
 

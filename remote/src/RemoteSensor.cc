@@ -98,10 +98,13 @@ remote::SensorUpsert RemoteSensor::ToSensorUpsert() const
 {
   remote::SensorUpsert out;
   out.sensor_id = static_cast<uint64_t>(this->id);
-  if (auto p = this->parent.lock())
-    out.parent_id = static_cast<uint64_t>(p->Id());
+  const uint64_t rootId = (this->scene && this->scene->RootVisual())
+      ? static_cast<uint64_t>(this->scene->RootVisual()->Id()) : 0ull;
+  math::Pose3d wirePose;
+  math::Vector3d wireScale;
+  this->ComputeWireTransform(rootId, out.parent_id, wirePose, wireScale);
   out.name = this->name;
-  out.local_pose = ToWirePose(this->LocalPose());
+  out.local_pose = ToWirePose(wirePose);
   out.visibility_mask = this->visibilityMask;
   out.properties = this->extProps;
   return out;
@@ -118,6 +121,11 @@ remote::SensorTriggerItem RemoteSensor::ToTriggerItem() const
 void RemoteSensor::ApplyBatchResult(const remote::SensorResultItem &)
 {
   this->hasPendingBatchResult = true;
+}
+
+void RemoteSensor::ApplyBatchResultMutable(remote::SensorResultItem &_result)
+{
+  this->ApplyBatchResult(_result);
 }
 
 //////////////////////////////////////////////////
@@ -389,6 +397,20 @@ void RemoteCamera::ApplyBatchResult(const remote::SensorResultItem &_result)
     this->renderTexture->SetPixelData(
         _result.rgb_data.data(), _result.rgb_data.size(),
         _result.width, _result.height, fmt);
+  }
+  this->hasPendingBatchResult = true;
+}
+
+void RemoteCamera::ApplyBatchResultMutable(remote::SensorResultItem &_result)
+{
+  if (this->renderTexture && !_result.rgb_data.empty())
+  {
+    PixelFormat fmt = (_result.pixel_format != 0)
+        ? static_cast<PixelFormat>(_result.pixel_format)
+        : ((_result.output_mask & remote::kSensorOutRgba)
+               ? PF_R8G8B8A8 : PF_R8G8B8);
+    this->renderTexture->SwapPixelData(
+        _result.rgb_data, _result.width, _result.height, fmt);
   }
   this->hasPendingBatchResult = true;
 }
@@ -921,6 +943,90 @@ remote::SensorTriggerItem RemoteDepthCamera::ToTriggerItem() const
   return item;
 }
 
+void RemoteDepthCamera::SynthesizeRgbPointCloud(uint32_t _w, uint32_t _h)
+{
+  const size_t n = static_cast<size_t>(_w) * _h;
+  this->rgbPointCloud.resize(n * 4u);
+  if (n == 0)
+    return;
+
+  const double hfovRad = this->HFOV().Radian();
+  if (_w != this->lutWidth || _h != this->lutHeight || hfovRad != this->lutHfov)
+  {
+    const double halfFov = std::max(1e-4, hfovRad * 0.5);
+    const double fl = static_cast<double>(_w) / (2.0 * std::tan(halfFov));
+    const double invFl = (fl > 0.0) ? (1.0 / fl) : 0.0;
+    const double cx = 0.5 * static_cast<double>(_w > 0 ? _w - 1 : 0);
+    const double cy = 0.5 * static_cast<double>(_h > 0 ? _h - 1 : 0);
+
+    this->tanYawLut.resize(_w);
+    for (uint32_t i = 0; i < _w; ++i)
+      this->tanYawLut[i] = static_cast<float>((cx - static_cast<double>(i)) * invFl);
+
+    this->tanPitchLut.resize(_h);
+    for (uint32_t j = 0; j < _h; ++j)
+    {
+      this->tanPitchLut[j] =
+          static_cast<float>((static_cast<double>(_h - j - 1) - cy) * invFl);
+    }
+
+    this->lutWidth = _w;
+    this->lutHeight = _h;
+    this->lutHfov = hfovRad;
+  }
+
+  static const std::vector<uint8_t> kEmptyRgb;
+  const auto &rgbVec =
+      this->depthTexture ? this->depthTexture->PixelData() : kEmptyRgb;
+  const bool hasRgb = (rgbVec.size() >= n * 3u);
+
+  const float *depth = this->depthImage.data();
+  float *dst = this->rgbPointCloud.data();
+  const float *tanYaw = this->tanYawLut.data();
+
+  if (hasRgb)
+  {
+    const uint8_t *rgb = rgbVec.data();
+    for (uint32_t j = 0; j < _h; ++j)
+    {
+      const float ty = this->tanPitchLut[j];
+      for (uint32_t i = 0; i < _w; ++i)
+      {
+        const float d = *depth++;
+        const bool fin = std::isfinite(d);
+        dst[0] = d;
+        dst[1] = fin ? (d * tanYaw[i]) : d;
+        dst[2] = fin ? (d * ty) : d;
+        const uint32_t packed =
+            (static_cast<uint32_t>(rgb[0]) << 24) |
+            (static_cast<uint32_t>(rgb[1]) << 16) |
+            (static_cast<uint32_t>(rgb[2]) << 8) | 0xFFu;
+        std::memcpy(dst + 3, &packed, sizeof(float));
+        dst += 4;
+        rgb += 3;
+      }
+    }
+  }
+  else
+  {
+    const float whitePacked = PackRgbaToFloat(255u, 255u, 255u, 255u);
+    for (uint32_t j = 0; j < _h; ++j)
+    {
+      const float ty = this->tanPitchLut[j];
+      for (uint32_t i = 0; i < _w; ++i)
+      {
+        const float d = *depth++;
+        const bool fin = std::isfinite(d);
+        dst[0] = d;
+        dst[1] = fin ? (d * tanYaw[i]) : d;
+        dst[2] = fin ? (d * ty) : d;
+        dst[3] = whitePacked;
+        dst += 4;
+      }
+    }
+  }
+}
+
 void RemoteDepthCamera::ApplyBatchResult(
     const remote::SensorResultItem &_result)
 {
@@ -930,65 +1036,68 @@ void RemoteDepthCamera::ApplyBatchResult(
 
   if (_result.depth_data.size() >= n)
   {
-    this->depthImage.assign(
-        _result.depth_data.begin(), _result.depth_data.begin() + n);
+    this->depthImage.resize(n);
+    if (n > 0)
+      std::memcpy(this->depthImage.data(), _result.depth_data.data(), n * sizeof(float));
   }
   else
   {
     this->depthImage.assign(n, math::INF_F);
   }
 
-  this->cachedRgb = _result.rgb_data;
-  if (this->depthTexture && !this->cachedRgb.empty())
+  const bool hasRgb = (_result.rgb_data.size() >= n * 3u);
+  if (this->depthTexture && hasRgb)
   {
     this->depthTexture->SetPixelData(
-        this->cachedRgb.data(), this->cachedRgb.size(), w, h, PF_R8G8B8);
+        _result.rgb_data.data(), _result.rgb_data.size(), w, h, PF_R8G8B8);
   }
-
-  // Synthesize PF_FLOAT32_RGBA RGB point cloud matching gz-sensors PointCloudUtil
-  this->rgbPointCloud.resize(n * 4u);
-  const double halfFov = std::max(1e-4, this->HFOV().Radian() * 0.5);
-  const double fl = static_cast<double>(w) / (2.0 * std::tan(halfFov));
-  const double invFl = (fl > 0.0) ? (1.0 / fl) : 0.0;
-  const double cx = 0.5 * static_cast<double>(w > 0 ? w - 1 : 0);
-  const double cy = 0.5 * static_cast<double>(h > 0 ? h - 1 : 0);
-  const bool hasRgb = (this->cachedRgb.size() >= n * 3u);
-
-  for (uint32_t j = 0; j < h; ++j)
+  else if (this->depthTexture && !hasRgb)
   {
-    const double tanPitch =
-        (static_cast<double>(h - j - 1) - cy) * invFl;
-    for (uint32_t i = 0; i < w; ++i)
-    {
-      const size_t px = static_cast<size_t>(j) * w + i;
-      const float d = this->depthImage[px];
-      float *dst = &this->rgbPointCloud[px * 4u];
-      if (std::isfinite(d))
-      {
-        const double tanYaw = (cx - static_cast<double>(i)) * invFl;
-        dst[0] = d;
-        dst[1] = static_cast<float>(d * tanYaw);
-        dst[2] = static_cast<float>(d * tanPitch);
-      }
-      else
-      {
-        dst[0] = d;
-        dst[1] = d;
-        dst[2] = d;
-      }
-      if (hasRgb)
-      {
-        dst[3] = PackRgbaToFloat(
-            this->cachedRgb[px * 3 + 0],
-            this->cachedRgb[px * 3 + 1],
-            this->cachedRgb[px * 3 + 2], 255u);
-      }
-      else
-      {
-        dst[3] = PackRgbaToFloat(255u, 255u, 255u, 255u);
-      }
-    }
+    this->depthTexture->ClearPixelData();
   }
+
+  if (this->newRgbPointCloud.ConnectionCount() > 0u)
+    this->SynthesizeRgbPointCloud(w, h);
+  else
+    this->rgbPointCloud.clear();
+
+  this->pendingBatchHasRgb = hasRgb;
+  this->hasPendingBatchResult = true;
+}
+
+void RemoteDepthCamera::ApplyBatchResultMutable(
+    remote::SensorResultItem &_result)
+{
+  const uint32_t w = _result.width > 0 ? _result.width : this->ImageWidth();
+  const uint32_t h = _result.height > 0 ? _result.height : this->ImageHeight();
+  const size_t n = static_cast<size_t>(w) * h;
+
+  if (_result.depth_data.size() >= n)
+  {
+    this->depthImage.swap(_result.depth_data);
+    if (this->depthImage.size() > n)
+      this->depthImage.resize(n);
+  }
+  else
+  {
+    this->depthImage.assign(n, math::INF_F);
+  }
+
+  const bool hasRgb = (_result.rgb_data.size() >= n * 3u);
+  if (this->depthTexture && hasRgb)
+  {
+    this->depthTexture->SwapPixelData(_result.rgb_data, w, h, PF_R8G8B8);
+  }
+  else if (this->depthTexture && !hasRgb)
+  {
+    this->depthTexture->ClearPixelData();
+  }
+
+  if (this->newRgbPointCloud.ConnectionCount() > 0u)
+    this->SynthesizeRgbPointCloud(w, h);
+  else
+    this->rgbPointCloud.clear();
+
   this->pendingBatchHasRgb = hasRgb;
   this->hasPendingBatchResult = true;
 }
@@ -1217,23 +1326,66 @@ void RemoteGpuRays::ApplyBatchResult(const remote::SensorResultItem &_result)
   const size_t n = static_cast<size_t>(hCount) * vCount;
   this->scanBuffer.resize(n * 3u);
 
+  const size_t depthN = _result.depth_data.size();
+  const size_t intN = _result.intensity_data.size();
+  const float *depthPtr = _result.depth_data.data();
+  const float *intPtr = _result.intensity_data.data();
+  float *dst = this->scanBuffer.data();
+  const bool doClamp = this->clamping;
+  const float minV = this->dataMinVal;
+  const float maxV = this->dataMaxVal;
+
   for (size_t i = 0; i < n; ++i)
   {
-    float range = (i < _result.depth_data.size())
-        ? _result.depth_data[i] : math::INF_F;
-    if (this->clamping)
+    float range = (i < depthN) ? depthPtr[i] : math::INF_F;
+    if (doClamp)
     {
-      if (range < this->dataMinVal) range = this->dataMinVal;
-      if (range > this->dataMaxVal) range = this->dataMaxVal;
+      if (range < minV) range = minV;
+      if (range > maxV) range = maxV;
     }
-    const float intensity = (i < _result.intensity_data.size())
-        ? _result.intensity_data[i] : 0.0f;
-    this->scanBuffer[i * 3 + 0] = range;
-    this->scanBuffer[i * 3 + 1] = intensity;
-    this->scanBuffer[i * 3 + 2] = 0.0f;
+    dst[0] = range;
+    dst[1] = (i < intN) ? intPtr[i] : 0.0f;
+    dst[2] = 0.0f;
+    dst += 3;
   }
   this->lastSemanticIds = _result.semantic_id_data;
   this->lastReturnIndices = _result.return_index_data;
+  this->hasPendingBatchResult = true;
+}
+
+void RemoteGpuRays::ApplyBatchResultMutable(remote::SensorResultItem &_result)
+{
+  const uint32_t hCount = _result.width > 0
+      ? _result.width : static_cast<uint32_t>(std::max(1, this->RangeCount()));
+  const uint32_t vCount = _result.height > 0
+      ? _result.height : static_cast<uint32_t>(std::max(1, this->VerticalRangeCount()));
+  const size_t n = static_cast<size_t>(hCount) * vCount;
+  this->scanBuffer.resize(n * 3u);
+
+  const size_t depthN = _result.depth_data.size();
+  const size_t intN = _result.intensity_data.size();
+  const float *depthPtr = _result.depth_data.data();
+  const float *intPtr = _result.intensity_data.data();
+  float *dst = this->scanBuffer.data();
+  const bool doClamp = this->clamping;
+  const float minV = this->dataMinVal;
+  const float maxV = this->dataMaxVal;
+
+  for (size_t i = 0; i < n; ++i)
+  {
+    float range = (i < depthN) ? depthPtr[i] : math::INF_F;
+    if (doClamp)
+    {
+      if (range < minV) range = minV;
+      if (range > maxV) range = maxV;
+    }
+    dst[0] = range;
+    dst[1] = (i < intN) ? intPtr[i] : 0.0f;
+    dst[2] = 0.0f;
+    dst += 3;
+  }
+  this->lastSemanticIds.swap(_result.semantic_id_data);
+  this->lastReturnIndices.swap(_result.return_index_data);
   this->hasPendingBatchResult = true;
 }
 
@@ -1331,6 +1483,13 @@ void RemoteThermalCamera::ApplyBatchResult(
     const remote::SensorResultItem &_result)
 {
   this->thermalBuffer = _result.thermal_data;
+  this->hasPendingBatchResult = true;
+}
+
+void RemoteThermalCamera::ApplyBatchResultMutable(
+    remote::SensorResultItem &_result)
+{
+  this->thermalBuffer.swap(_result.thermal_data);
   this->hasPendingBatchResult = true;
 }
 
@@ -1463,6 +1622,18 @@ void RemoteSegmentationCamera::ApplyBatchResult(
   this->hasPendingBatchResult = true;
 }
 
+void RemoteSegmentationCamera::ApplyBatchResultMutable(
+    remote::SensorResultItem &_result)
+{
+  if (!_result.rgb_data.empty())
+  {
+    this->segBuffer.swap(_result.rgb_data);
+    this->hasPendingBatchResult = true;
+    return;
+  }
+  this->ApplyBatchResult(_result);
+}
+
 //////////////////////////////////////////////////
 // RemoteWideAngleCamera
 //////////////////////////////////////////////////
@@ -1538,6 +1709,19 @@ void RemoteWideAngleCamera::ApplyBatchResult(
     const remote::SensorResultItem &_result)
 {
   this->wideBuffer = _result.rgb_data;
+  if (this->wideTexture && !this->wideBuffer.empty())
+  {
+    this->wideTexture->SetPixelData(
+        this->wideBuffer.data(), this->wideBuffer.size(),
+        _result.width, _result.height, PF_R8G8B8);
+  }
+  this->hasPendingBatchResult = true;
+}
+
+void RemoteWideAngleCamera::ApplyBatchResultMutable(
+    remote::SensorResultItem &_result)
+{
+  this->wideBuffer.swap(_result.rgb_data);
   if (this->wideTexture && !this->wideBuffer.empty())
   {
     this->wideTexture->SetPixelData(

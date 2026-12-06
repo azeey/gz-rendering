@@ -84,6 +84,12 @@ namespace gz
         public: using SampleCallback =
             std::function<void(const uint8_t *_data, size_t _len, bool _isShm)>;
 
+        public: using ReplyViewCallback =
+            std::function<bool(const uint8_t *_data, size_t _len, bool _isShm)>;
+
+        public: using FillBufferFn =
+            std::function<bool(uint8_t *_dst, size_t _len)>;
+
         public: using QueryCallback =
             std::function<bool(const uint8_t *_reqData, size_t _reqLen,
                                std::vector<uint8_t> &_replyOut)>;
@@ -94,6 +100,79 @@ namespace gz
         public: using MultiReplyQueryCallback =
             std::function<void(const uint8_t *_reqData, size_t _reqLen,
                                const ReplySender &_sendReply)>;
+
+        /// \brief Zero-copy reply sink passed to DirectQueryCallback.
+        /// Allows server queryables to serialize directly into a Zenoh SHM
+        /// buffer without allocating an intermediate heap vector.
+        public: class DirectReplySink
+        {
+          public: bool Send(const uint8_t *_data, size_t _len) const
+          {
+            if (!this->owner_ || !this->query_ || !this->replyKey_)
+              return false;
+            z_owned_bytes_t repBytes;
+            this->owner_->MakeBytes(
+                _data, _len, _len >= 4096u, &repBytes);
+            z_query_reply_options_t ropts;
+            z_query_reply_options_default(&ropts);
+            return z_query_reply(
+                this->query_, this->replyKey_, z_move(repBytes), &ropts) == Z_OK;
+          }
+
+          public: bool Send(const std::vector<uint8_t> &_buf) const
+          {
+            return this->Send(_buf.data(), _buf.size());
+          }
+
+          /// \brief Allocate a Zenoh SHM buffer of _exactBytes (falling back
+          /// to heap when SHM is unavailable or _exactBytes < 4096), invoke
+          /// _fillFn(dst, _exactBytes) directly in-place, and send the reply.
+          public: bool SendDirect(
+              size_t _exactBytes, const FillBufferFn &_fillFn) const
+          {
+            if (!this->owner_ || !this->query_ || !this->replyKey_ || !_fillFn)
+              return false;
+            z_owned_bytes_t repBytes;
+            if (!this->owner_->MakeBytesDirect(
+                    _exactBytes, _fillFn, _exactBytes >= 4096u, &repBytes))
+            {
+              return false;
+            }
+            z_query_reply_options_t ropts;
+            z_query_reply_options_default(&ropts);
+            return z_query_reply(
+                this->query_, this->replyKey_, z_move(repBytes), &ropts) == Z_OK;
+          }
+
+          /// \brief Zero-copy encode & reply for SensorBatchResult straight
+          /// into Zenoh shared memory.
+          public: bool SendSensorBatchResult(
+              const SensorBatchResult &_res) const
+          {
+            const size_t sz = EncodedSize(_res);
+            return this->SendDirect(
+                sz,
+                [&_res](uint8_t *_dst, size_t _cap) -> bool
+                {
+                  return EncodeInto(_res, _dst, _cap) == _cap;
+                });
+          }
+
+          private: friend class RemoteTransport;
+          private: DirectReplySink(
+              RemoteTransport *_owner,
+              z_loaned_query_t *_query,
+              const z_loaned_keyexpr_t *_replyKey)
+            : owner_(_owner), query_(_query), replyKey_(_replyKey)
+          {}
+          private: RemoteTransport *owner_ = nullptr;
+          private: z_loaned_query_t *query_ = nullptr;
+          private: const z_loaned_keyexpr_t *replyKey_ = nullptr;
+        };
+
+        public: using DirectQueryCallback =
+            std::function<void(const uint8_t *_reqData, size_t _reqLen,
+                               const DirectReplySink &_reply)>;
 
         public: RemoteTransport() = default;
         public: ~RemoteTransport() { this->Close(); }
@@ -404,6 +483,135 @@ namespace gz
           return true;
         }
 
+        /// \brief Register a zero-copy Zenoh Queryable handler that writes
+        /// replies directly into Zenoh SHM via DirectReplySink.
+        public: bool DeclareDirectQueryable(
+            const std::string &_keyExpr, DirectQueryCallback _cb)
+        {
+          if (!this->IsOpen())
+            return false;
+          auto state = std::make_unique<QueryableState>();
+          state->owner = this;
+          state->keyExpr = _keyExpr;
+          state->directCb = std::move(_cb);
+
+          z_owned_closure_query_t closure;
+          z_closure(&closure, &RemoteTransport::OnQueryTrampoline,
+                    nullptr, state.get());
+
+          z_view_keyexpr_t ke;
+          if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
+          {
+            std::cerr << "[gz-rendering-remote] Invalid queryable keyexpr: "
+                      << _keyExpr << std::endl;
+            return false;
+          }
+          z_queryable_options_t opts;
+          z_queryable_options_default(&opts);
+          opts.complete = true;
+
+          if (z_declare_queryable(
+                  z_loan(this->session_), &state->handle, z_loan(ke),
+                  z_move(closure), &opts) < 0)
+          {
+            std::cerr << "[gz-rendering-remote] Failed to declare queryable: "
+                      << _keyExpr << std::endl;
+            return false;
+          }
+          std::lock_guard<std::mutex> lk(this->queryableMtx_);
+          this->queryables_.push_back(std::move(state));
+          return true;
+        }
+
+        /// \brief Synchronous Zenoh z_get invoking _onReply directly on the
+        /// loaned SHM buffer (zero intermediate copy/allocation) or slice view.
+        public: bool QueryDirect(
+            const std::string &_keyExpr,
+            const uint8_t *_reqData,
+            size_t _reqLen,
+            const ReplyViewCallback &_onReply,
+            uint64_t _timeoutMs = 10000)
+        {
+          if (!this->IsOpen() || !_onReply)
+            return false;
+
+          z_view_keyexpr_t ke;
+          if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
+            return false;
+
+          z_owned_closure_reply_t closure;
+          z_owned_fifo_handler_reply_t handler;
+          z_fifo_channel_reply_new(&closure, &handler, 64);
+
+          z_get_options_t opts;
+          z_get_options_default(&opts);
+          opts.target = Z_QUERY_TARGET_BEST_MATCHING;
+          opts.consolidation.mode = Z_CONSOLIDATION_MODE_NONE;
+          opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
+          opts.timeout_ms = _timeoutMs;
+
+          z_owned_bytes_t reqPayload;
+          if (_reqData && _reqLen > 0)
+          {
+            this->MakeBytes(
+                _reqData, _reqLen, _reqLen >= 4096u, &reqPayload);
+            opts.payload = z_move(reqPayload);
+          }
+
+          if (z_get(z_loan(this->session_), z_loan(ke), "",
+                    z_move(closure), &opts) < 0)
+          {
+            z_drop(z_move(handler));
+            return false;
+          }
+
+          bool anyOk = false;
+          z_owned_reply_t reply;
+          while (z_fifo_handler_reply_recv(z_loan(handler), &reply) == Z_OK)
+          {
+            const z_loaned_reply_t *loanedReply = z_loan(reply);
+            if (z_reply_is_ok(loanedReply))
+            {
+              const z_loaned_sample_t *sample = z_reply_ok(loanedReply);
+              const z_loaned_bytes_t *payload = z_sample_payload(sample);
+              const z_loaned_shm_t *shm = nullptr;
+              if (payload &&
+                  z_bytes_as_loaned_shm(payload, &shm) == Z_OK &&
+                  shm != nullptr)
+              {
+                if (_onReply(z_shm_data(shm), z_shm_len(shm), true))
+                  anyOk = true;
+              }
+              else if (payload)
+              {
+                z_owned_slice_t slice;
+                if (z_bytes_to_slice(payload, &slice) == Z_OK)
+                {
+                  const z_loaned_slice_t *loaned = z_loan(slice);
+                  if (_onReply(z_slice_data(loaned), z_slice_len(loaned), false))
+                    anyOk = true;
+                  z_drop(z_move(slice));
+                }
+              }
+            }
+            z_drop(z_move(reply));
+          }
+
+          z_drop(z_move(handler));
+          return anyOk;
+        }
+
+        /// \brief Overload of QueryDirect taking a std::vector<uint8_t> request.
+        public: bool QueryDirect(
+            const std::string &_keyExpr,
+            const std::vector<uint8_t> &_request,
+            const ReplyViewCallback &_onReply,
+            uint64_t _timeoutMs = 10000)
+        {
+          return this->QueryDirect(
+              _keyExpr, _request.data(), _request.size(), _onReply, _timeoutMs);
+        }
+
         /// \brief Synchronous Zenoh z_get expecting a single reply payload.
         public: bool Query(
             const std::string &_keyExpr,
@@ -411,14 +619,21 @@ namespace gz
             std::vector<uint8_t> &_replyOut,
             uint64_t _timeoutMs = 5000)
         {
-          std::vector<std::vector<uint8_t>> replies;
-          if (!this->QueryMulti(_keyExpr, _request, replies, _timeoutMs) ||
-              replies.empty())
-          {
-            return false;
-          }
-          _replyOut = std::move(replies.front());
-          return true;
+          _replyOut.clear();
+          bool got = false;
+          return this->QueryDirect(
+              _keyExpr, _request.data(), _request.size(),
+              [&_replyOut, &got](const uint8_t *_data, size_t _len, bool) -> bool
+              {
+                if (got)
+                  return true;
+                _replyOut.resize(_len);
+                if (_len > 0)
+                  std::memcpy(_replyOut.data(), _data, _len);
+                got = true;
+                return true;
+              },
+              _timeoutMs) && got;
         }
 
         /// \brief Synchronous Zenoh z_get collecting all OK replies (e.g.
@@ -430,57 +645,17 @@ namespace gz
             uint64_t _timeoutMs = 10000)
         {
           _repliesOut.clear();
-          if (!this->IsOpen())
-            return false;
-
-          z_view_keyexpr_t ke;
-          if (z_view_keyexpr_from_str(&ke, _keyExpr.c_str()) < 0)
-            return false;
-
-          z_owned_closure_reply_t closure;
-          z_owned_fifo_handler_reply_t handler;
-          z_fifo_channel_reply_new(&closure, &handler, 256);
-
-          z_get_options_t opts;
-          z_get_options_default(&opts);
-          opts.target = Z_QUERY_TARGET_BEST_MATCHING;
-          opts.consolidation.mode = Z_CONSOLIDATION_MODE_NONE;
-          opts.congestion_control = Z_CONGESTION_CONTROL_BLOCK;
-          opts.timeout_ms = _timeoutMs;
-
-          z_owned_bytes_t reqPayload;
-          if (!_request.empty())
-          {
-            this->MakeBytes(
-                _request.data(), _request.size(),
-                _request.size() >= 4096u, &reqPayload);
-            opts.payload = z_move(reqPayload);
-          }
-
-          if (z_get(z_loan(this->session_), z_loan(ke), "",
-                    z_move(closure), &opts) < 0)
-          {
-            z_drop(z_move(handler));
-            return false;
-          }
-
-          z_owned_reply_t reply;
-          while (z_fifo_handler_reply_recv(z_loan(handler), &reply) == Z_OK)
-          {
-            const z_loaned_reply_t *loanedReply = z_loan(reply);
-            if (z_reply_is_ok(loanedReply))
-            {
-              const z_loaned_sample_t *sample = z_reply_ok(loanedReply);
-              const z_loaned_bytes_t *payload = z_sample_payload(sample);
-              std::vector<uint8_t> buf;
-              ExtractBytes(payload, buf);
-              _repliesOut.push_back(std::move(buf));
-            }
-            z_drop(z_move(reply));
-          }
-
-          z_drop(z_move(handler));
-          return !_repliesOut.empty();
+          return this->QueryDirect(
+              _keyExpr, _request.data(), _request.size(),
+              [&_repliesOut](const uint8_t *_data, size_t _len, bool) -> bool
+              {
+                std::vector<uint8_t> buf(_len);
+                if (_len > 0)
+                  std::memcpy(buf.data(), _data, _len);
+                _repliesOut.push_back(std::move(buf));
+                return true;
+              },
+              _timeoutMs) && !_repliesOut.empty();
         }
 
         // ====================================================================
@@ -493,10 +668,16 @@ namespace gz
             HandshakeReply &_rep,
             uint64_t _timeoutMs = 3000)
         {
-          std::vector<uint8_t> raw;
-          return this->Query(
-              topics::HandshakeQuery(_session), Encode(_req), raw, _timeoutMs) &&
-              Decode(raw.data(), raw.size(), _rep);
+          bool decoded = false;
+          return this->QueryDirect(
+              topics::HandshakeQuery(_session), Encode(_req),
+              [&_rep, &decoded](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                if (decoded) return true;
+                decoded = Decode(_d, _n, _rep);
+                return decoded;
+              },
+              _timeoutMs) && decoded;
         }
 
         public: bool CallSnapshot(
@@ -506,22 +687,22 @@ namespace gz
             uint64_t _timeoutMs = 15000)
         {
           _chunksOut.clear();
-          std::vector<std::vector<uint8_t>> rawReplies;
-          if (!this->QueryMulti(
-                  topics::SnapshotQuery(_session), Encode(_req),
-                  rawReplies, _timeoutMs))
-          {
-            return false;
-          }
-          _chunksOut.reserve(rawReplies.size());
-          for (const auto &raw : rawReplies)
-          {
-            SnapshotChunk chunk;
-            if (!Decode(raw.data(), raw.size(), chunk))
-              return false;
-            _chunksOut.push_back(std::move(chunk));
-          }
-          return true;
+          bool allOk = true;
+          const bool got = this->QueryDirect(
+              topics::SnapshotQuery(_session), Encode(_req),
+              [&_chunksOut, &allOk](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                SnapshotChunk chunk;
+                if (!Decode(_d, _n, chunk))
+                {
+                  allOk = false;
+                  return false;
+                }
+                _chunksOut.push_back(std::move(chunk));
+                return true;
+              },
+              _timeoutMs);
+          return got && allOk && !_chunksOut.empty();
         }
 
         public: bool CallSceneMeta(
@@ -530,10 +711,16 @@ namespace gz
             SceneMetaReply &_rep,
             uint64_t _timeoutMs = 5000)
         {
-          std::vector<uint8_t> raw;
-          return this->Query(
-              topics::SceneMetaQuery(_session), Encode(_req), raw, _timeoutMs) &&
-              Decode(raw.data(), raw.size(), _rep);
+          bool decoded = false;
+          return this->QueryDirect(
+              topics::SceneMetaQuery(_session), Encode(_req),
+              [&_rep, &decoded](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                if (decoded) return true;
+                decoded = Decode(_d, _n, _rep);
+                return decoded;
+              },
+              _timeoutMs) && decoded;
         }
 
         public: bool CallRayPick(
@@ -542,10 +729,16 @@ namespace gz
             RayPickReply &_rep,
             uint64_t _timeoutMs = 3000)
         {
-          std::vector<uint8_t> raw;
-          return this->Query(
-              topics::RayPickQuery(_session), Encode(_req), raw, _timeoutMs) &&
-              Decode(raw.data(), raw.size(), _rep);
+          bool decoded = false;
+          return this->QueryDirect(
+              topics::RayPickQuery(_session), Encode(_req),
+              [&_rep, &decoded](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                if (decoded) return true;
+                decoded = Decode(_d, _n, _rep);
+                return decoded;
+              },
+              _timeoutMs) && decoded;
         }
 
         public: bool CallSensorBatch(
@@ -554,10 +747,16 @@ namespace gz
             SensorBatchResult &_rep,
             uint64_t _timeoutMs = 10000)
         {
-          std::vector<uint8_t> raw;
-          return this->Query(
-              topics::SensorBatchQuery(_session), Encode(_req), raw, _timeoutMs) &&
-              Decode(raw.data(), raw.size(), _rep);
+          bool decoded = false;
+          return this->QueryDirect(
+              topics::SensorBatchQuery(_session), Encode(_req),
+              [&_rep, &decoded](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                if (decoded) return true;
+                decoded = Decode(_d, _n, _rep);
+                return decoded;
+              },
+              _timeoutMs) && decoded;
         }
 
         public: bool CallAssetBlob(
@@ -566,10 +765,16 @@ namespace gz
             AssetBlobReply &_rep,
             uint64_t _timeoutMs = 10000)
         {
-          std::vector<uint8_t> raw;
-          return this->Query(
-              topics::AssetBlobQuery(_session), Encode(_req), raw, _timeoutMs) &&
-              Decode(raw.data(), raw.size(), _rep);
+          bool decoded = false;
+          return this->QueryDirect(
+              topics::AssetBlobQuery(_session), Encode(_req),
+              [&_rep, &decoded](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                if (decoded) return true;
+                decoded = Decode(_d, _n, _rep);
+                return decoded;
+              },
+              _timeoutMs) && decoded;
         }
 
         public: bool CallViewportConfig(
@@ -578,10 +783,16 @@ namespace gz
             ViewportConfigReply &_rep,
             uint64_t _timeoutMs = 3000)
         {
-          std::vector<uint8_t> raw;
-          return this->Query(
-              topics::ViewportConfigQuery(_session), Encode(_req), raw, _timeoutMs) &&
-              Decode(raw.data(), raw.size(), _rep);
+          bool decoded = false;
+          return this->QueryDirect(
+              topics::ViewportConfigQuery(_session), Encode(_req),
+              [&_rep, &decoded](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                if (decoded) return true;
+                decoded = Decode(_d, _n, _rep);
+                return decoded;
+              },
+              _timeoutMs) && decoded;
         }
 
         public: bool CallRendererSettings(
@@ -590,62 +801,69 @@ namespace gz
             RendererSettingsReply &_rep,
             uint64_t _timeoutMs = 5000)
         {
-          std::vector<uint8_t> raw;
-          return this->Query(
-              topics::RendererSettingsQuery(_session), Encode(_req), raw,
-              _timeoutMs) &&
-              Decode(raw.data(), raw.size(), _rep);
+          bool decoded = false;
+          return this->QueryDirect(
+              topics::RendererSettingsQuery(_session), Encode(_req),
+              [&_rep, &decoded](const uint8_t *_d, size_t _n, bool) -> bool
+              {
+                if (decoded) return true;
+                decoded = Decode(_d, _n, _rep);
+                return decoded;
+              },
+              _timeoutMs) && decoded;
         }
 
         private: void MakeBytes(
             const uint8_t *_data, size_t _len, bool _preferShm,
             z_owned_bytes_t *_out)
         {
-          bool usedShm = false;
+          z_buf_layout_alloc_result_t res;
+          bool gotShm = false;
           if (_preferShm && this->hasShm_ && _len >= 4096u)
           {
             std::lock_guard<std::mutex> lk(this->shmMtx_);
-            z_buf_layout_alloc_result_t res;
             z_shm_provider_alloc_gc_defrag(
                 &res, z_loan(this->shmProvider_), _len);
-            if (res.status == ZC_BUF_LAYOUT_ALLOC_STATUS_OK)
-            {
-              std::memcpy(z_shm_mut_data_mut(z_loan_mut(res.buf)), _data, _len);
-              z_bytes_from_shm_mut(_out, z_move(res.buf));
-              usedShm = true;
-            }
+            gotShm = (res.status == ZC_BUF_LAYOUT_ALLOC_STATUS_OK);
           }
-          if (!usedShm)
+          if (gotShm)
           {
-            z_bytes_copy_from_buf(_out, _data, _len);
+            std::memcpy(z_shm_mut_data_mut(z_loan_mut(res.buf)), _data, _len);
+            z_bytes_from_shm_mut(_out, z_move(res.buf));
+            return;
           }
+          z_bytes_copy_from_buf(_out, _data, _len);
         }
 
-        private: static void ExtractBytes(
-            const z_loaned_bytes_t *_payload, std::vector<uint8_t> &_out)
+        private: bool MakeBytesDirect(
+            size_t _len, const FillBufferFn &_fillFn, bool _preferShm,
+            z_owned_bytes_t *_out)
         {
-          if (!_payload)
+          z_buf_layout_alloc_result_t res;
+          bool gotShm = false;
+          if (_preferShm && this->hasShm_ && _len >= 4096u)
           {
-            _out.clear();
-            return;
+            std::lock_guard<std::mutex> lk(this->shmMtx_);
+            z_shm_provider_alloc_gc_defrag(
+                &res, z_loan(this->shmProvider_), _len);
+            gotShm = (res.status == ZC_BUF_LAYOUT_ALLOC_STATUS_OK);
           }
-          const z_loaned_shm_t *shm = nullptr;
-          if (z_bytes_as_loaned_shm(_payload, &shm) == Z_OK && shm != nullptr)
+          if (gotShm)
           {
-            const uint8_t *p = z_shm_data(shm);
-            const size_t n = z_shm_len(shm);
-            _out.assign(p, p + n);
-            return;
+            uint8_t *dst = z_shm_mut_data_mut(z_loan_mut(res.buf));
+            if (!_fillFn(dst, _len))
+            {
+              z_drop(z_move(res.buf));
+              return false;
+            }
+            z_bytes_from_shm_mut(_out, z_move(res.buf));
+            return true;
           }
-          z_owned_slice_t slice;
-          if (z_bytes_to_slice(_payload, &slice) == Z_OK)
-          {
-            const z_loaned_slice_t *loaned = z_loan(slice);
-            const uint8_t *p = z_slice_data(loaned);
-            const size_t n = z_slice_len(loaned);
-            _out.assign(p, p + n);
-            z_drop(z_move(slice));
-          }
+          std::vector<uint8_t> tmp(_len);
+          if (!_fillFn(tmp.data(), _len))
+            return false;
+          z_bytes_copy_from_buf(_out, tmp.data(), _len);
+          return true;
         }
 
         private: struct SubState
@@ -662,6 +880,7 @@ namespace gz
           std::string keyExpr;
           z_owned_queryable_t handle{};
           MultiReplyQueryCallback multiCb;
+          DirectQueryCallback directCb;
         };
 
         private: static void OnSubDropTrampoline(void *_ctx)
@@ -698,26 +917,55 @@ namespace gz
             z_loaned_query_t *_query, void *_ctx)
         {
           auto *state = static_cast<QueryableState *>(_ctx);
-          if (!state || !state->owner || !state->multiCb)
+          if (!state || !state->owner || (!state->multiCb && !state->directCb))
             return;
-          std::vector<uint8_t> reqBuf;
+
+          const uint8_t *reqPtr = nullptr;
+          size_t reqLen = 0;
+          z_owned_slice_t reqSlice{};
+          bool hasSlice = false;
           const z_loaned_bytes_t *reqPayload = z_query_payload(_query);
           if (reqPayload)
-            ExtractBytes(reqPayload, reqBuf);
+          {
+            const z_loaned_shm_t *shm = nullptr;
+            if (z_bytes_as_loaned_shm(reqPayload, &shm) == Z_OK &&
+                shm != nullptr)
+            {
+              reqPtr = z_shm_data(shm);
+              reqLen = z_shm_len(shm);
+            }
+            else if (z_bytes_to_slice(reqPayload, &reqSlice) == Z_OK)
+            {
+              const z_loaned_slice_t *loaned = z_loan(reqSlice);
+              reqPtr = z_slice_data(loaned);
+              reqLen = z_slice_len(loaned);
+              hasSlice = true;
+            }
+          }
 
           const z_loaned_keyexpr_t *replyKey = z_query_keyexpr(_query);
-          auto sendReply = [state, _query, replyKey](
-                               const std::vector<uint8_t> &_rep)
+          if (state->directCb)
           {
-            z_owned_bytes_t repBytes;
-            state->owner->MakeBytes(
-                _rep.data(), _rep.size(), _rep.size() >= 4096u, &repBytes);
-            z_query_reply_options_t ropts;
-            z_query_reply_options_default(&ropts);
-            z_query_reply(_query, replyKey, z_move(repBytes), &ropts);
-          };
+            DirectReplySink sink(state->owner, _query, replyKey);
+            state->directCb(reqPtr, reqLen, sink);
+          }
+          else if (state->multiCb)
+          {
+            auto sendReply = [state, _query, replyKey](
+                                 const std::vector<uint8_t> &_rep)
+            {
+              z_owned_bytes_t repBytes;
+              state->owner->MakeBytes(
+                  _rep.data(), _rep.size(), _rep.size() >= 4096u, &repBytes);
+              z_query_reply_options_t ropts;
+              z_query_reply_options_default(&ropts);
+              z_query_reply(_query, replyKey, z_move(repBytes), &ropts);
+            };
+            state->multiCb(reqPtr, reqLen, sendReply);
+          }
 
-          state->multiCb(reqBuf.data(), reqBuf.size(), sendReply);
+          if (hasSlice)
+            z_drop(z_move(reqSlice));
         }
 
         private: std::atomic<bool> open_{false};

@@ -785,7 +785,6 @@ void RemoteWireBox::Init()
     this->scene->RegisterDynamicGeometry(this->dynGeom);
   }
   this->wireBoxDirty = true;
-  this->RebuildDynamic();
 }
 
 void RemoteWireBox::PreRender()
@@ -818,6 +817,7 @@ void RemoteWireBox::SetMaterial(MaterialPtr _material, bool _unique)
   RemoteGeometry::SetMaterial(_material, _unique);
   if (this->dynGeom)
     this->dynGeom->SetMaterial(this->material, false);
+  this->wireBoxDirty = true;
 }
 
 void RemoteWireBox::RebuildDynamic()
@@ -831,6 +831,11 @@ void RemoteWireBox::RebuildDynamic()
 
   const math::Vector3d mn = this->box.Min();
   const math::Vector3d mx = this->box.Max();
+  if (!mn.IsFinite() || !mx.IsFinite() ||
+      mn.X() > mx.X() || mn.Y() > mx.Y() || mn.Z() > mx.Z())
+  {
+    return;
+  }
   const math::Color c = this->material
       ? this->material->Diffuse() : math::Color::White;
   auto seg = [&](const math::Vector3d &_a, const math::Vector3d &_b)

@@ -84,8 +84,25 @@ namespace gz
       }
       public: void SetRemoteVisualId(uint64_t _vid) { this->remoteVisualId = _vid; }
 
-      /// \brief Set raw pose silently (used during mirror sync without marking dirty).
+      /// \brief Set raw pose silently (used during mirror sync without marking
+      /// this mirrored node dirty; marks any attached non-mirrored overlay
+      /// descendants transform-dirty if the pose changed).
       public: void SetMirroredLocalPose(const math::Pose3d &_pose);
+
+      /// \brief Mark direct non-mirrored overlay descendants (traversing
+      /// through mirrored subtrees) transform-dirty so their flattened wire
+      /// poses track this mirrored ancestor's motion.
+      public: void MarkNonMirroredDescendantsDirty();
+
+      /// \brief Compute wire (parent_id, pose, scale) for a non-mirrored node,
+      /// using RawLocalPose() (preserving SetOrigin()) and flattening to
+      /// parent_id = 0 with effective world pose/scale when immediate parent
+      /// is a mirrored world/* node or the scene root.
+      public: void ComputeWireTransform(
+                  uint64_t _rootId,
+                  uint64_t &_outParentId,
+                  math::Pose3d &_outPose,
+                  math::Vector3d &_outScale) const;
 
       // Documentation inherited
       protected: virtual void SetLocalScaleImpl(
@@ -130,6 +147,8 @@ namespace gz
 
       private: friend class RemoteVisual;
       private: friend class RemoteScene;
+      private: friend class RemoteLight;
+      private: friend class RemoteSensor;
     };
     }
   }

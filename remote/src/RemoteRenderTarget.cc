@@ -49,10 +49,33 @@ void RemoteRenderTarget::SetPixelData(
 {
   if (!_data || _bytes == 0 || _width == 0 || _height == 0)
     return;
-  this->cachedPixels.assign(_data, _data + _bytes);
+  this->cachedPixels.resize(_bytes);
+  std::memcpy(this->cachedPixels.data(), _data, _bytes);
   this->cachedWidth = _width;
   this->cachedHeight = _height;
   this->cachedFormat = _srcFormat;
+}
+
+//////////////////////////////////////////////////
+void RemoteRenderTarget::SwapPixelData(
+    std::vector<uint8_t> &_pixels,
+    unsigned int _width, unsigned int _height,
+    PixelFormat _srcFormat)
+{
+  if (_pixels.empty() || _width == 0 || _height == 0)
+    return;
+  this->cachedPixels.swap(_pixels);
+  this->cachedWidth = _width;
+  this->cachedHeight = _height;
+  this->cachedFormat = _srcFormat;
+}
+
+//////////////////////////////////////////////////
+void RemoteRenderTarget::ClearPixelData()
+{
+  this->cachedPixels.clear();
+  this->cachedWidth = 0;
+  this->cachedHeight = 0;
 }
 
 //////////////////////////////////////////////////

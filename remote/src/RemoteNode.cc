@@ -110,14 +110,83 @@ void RemoteNode::SetUserData(const std::string &_key, Variant _value)
 //////////////////////////////////////////////////
 void RemoteNode::SetMirroredLocalPose(const math::Pose3d &_pose)
 {
+  const bool changed =
+      !this->localPose.Pos().Equal(_pose.Pos(), 1e-6) ||
+      !this->localPose.Rot().Equal(_pose.Rot(), 1e-6);
   this->localPose = _pose;
+  if (changed)
+    this->MarkNonMirroredDescendantsDirty();
+}
+
+//////////////////////////////////////////////////
+void RemoteNode::MarkNonMirroredDescendantsDirty()
+{
+  if (!this->children)
+    return;
+  for (unsigned int i = 0; i < this->children->Size(); ++i)
+  {
+    auto child = std::dynamic_pointer_cast<RemoteNode>(
+        this->children->GetByIndex(i));
+    if (!child)
+      continue;
+    if (child->IsMirrored())
+      child->MarkNonMirroredDescendantsDirty();
+    else
+      child->MarkNodeDirtyTransform(false);
+  }
+}
+
+//////////////////////////////////////////////////
+void RemoteNode::ComputeWireTransform(
+    uint64_t _rootId,
+    uint64_t &_outParentId,
+    math::Pose3d &_outPose,
+    math::Vector3d &_outScale) const
+{
+  _outParentId = 0ull;
+  _outPose = this->RawLocalPose();
+  _outScale = this->LocalScale();
+
+  auto p = this->parent.lock();
+  if (!p)
+    return;
+
+  const uint64_t pid = static_cast<uint64_t>(p->Id());
+  if (pid == _rootId)
+  {
+    _outParentId = 0ull;
+    return;
+  }
+
+  if (p->IsMirrored())
+  {
+    // Mirrored parents exist only in the authoritative "world" namespace, not
+    // in this client's "gui/<cid>" namespace. Flatten into namespace root
+    // (parent_id = 0) with effective world pose and scale.
+    _outParentId = 0ull;
+    const math::Pose3d parentWorld = p->WorldPose();
+    const math::Vector3d parentScale = p->WorldScale();
+    math::Pose3d scaledLocal = _outPose;
+    scaledLocal.Pos() *= parentScale;
+    _outPose = parentWorld * scaledLocal;
+    if (this->InheritScale())
+      _outScale = parentScale * _outScale;
+    return;
+  }
+
+  _outParentId = pid;
 }
 
 //////////////////////////////////////////////////
 void RemoteNode::SetLocalScaleImpl(const math::Vector3d &_scale)
 {
+  if (this->localScale == _scale)
+    return;
   this->localScale = _scale;
-  this->MarkNodeDirtyTransform(false);
+  if (this->mirrored)
+    this->MarkNonMirroredDescendantsDirty();
+  else
+    this->MarkNodeDirtyTransform(false);
 }
 
 //////////////////////////////////////////////////
@@ -134,7 +203,10 @@ bool RemoteNode::AttachChild(NodePtr _child)
     return false;
 
   derived->SetParent(this->SharedThis());
-  derived->MarkNodeDirtyTransform(true);
+  if (derived->IsMirrored())
+    derived->MarkNonMirroredDescendantsDirty();
+  else
+    derived->MarkNodeDirtyTransform(true);
   return true;
 }
 
@@ -146,7 +218,10 @@ bool RemoteNode::DetachChild(NodePtr _child)
     return false;
 
   derived->SetParent(nullptr);
-  derived->MarkNodeDirtyTransform(true);
+  if (derived->IsMirrored())
+    derived->MarkNonMirroredDescendantsDirty();
+  else
+    derived->MarkNodeDirtyTransform(true);
   return true;
 }
 
@@ -159,8 +234,13 @@ math::Pose3d RemoteNode::RawLocalPose() const
 //////////////////////////////////////////////////
 void RemoteNode::SetRawLocalPose(const math::Pose3d &_pose)
 {
+  if (this->localPose == _pose)
+    return;
   this->localPose = _pose;
-  this->MarkNodeDirtyTransform(false);
+  if (this->mirrored)
+    this->MarkNonMirroredDescendantsDirty();
+  else
+    this->MarkNodeDirtyTransform(false);
 }
 
 //////////////////////////////////////////////////

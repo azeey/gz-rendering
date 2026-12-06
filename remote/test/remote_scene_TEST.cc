@@ -23,6 +23,7 @@
 #include <gz/common/Mesh.hh>
 #include <gz/common/SubMesh.hh>
 
+#include "gz/rendering/ArrowVisual.hh"
 #include "gz/rendering/GraphicsAPI.hh"
 #include "gz/rendering/Grid.hh"
 #include "gz/rendering/GizmoVisual.hh"
@@ -288,6 +289,106 @@ TEST(RemoteSceneTest, ShadowGraphReadsAndDirtyBatching)
     EXPECT_TRUE(uniqueSubMeshNames.insert(sm->Name()).second);
   }
   EXPECT_EQ(5u, uniqueSubMeshNames.size());
+
+  // LocalBoundingBox() must transform child geometry by relative pose
+  const auto parentLocalBox = parentVis->LocalBoundingBox();
+  // childVis is at local (0.5, 0, 0) with scale (2, 2, 2) -> box [-1..1] + 0.5
+  EXPECT_NEAR(-0.5, parentLocalBox.Min().X(), 1e-5);
+  EXPECT_NEAR(1.5, parentLocalBox.Max().X(), 1e-5);
+
+  // No-op SetLocalPose / SetLocalScale must not trigger redundant delta flushes
+  scene->PreRender();
+  const uint64_t flushBeforeNoOp = scene->FlushCount();
+  parentVis->SetLocalPosition(4.0, 5.0, 6.0);
+  childVis->SetLocalScale(2.0, 2.0, 2.0);
+  scene->PreRender();
+  EXPECT_EQ(flushBeforeNoOp, scene->FlushCount());
+
+  // BaseArrowVisual: RawLocalPose preserves SetOrigin() offsets for cone &
+  // cylinder, SetVisible() cascades to Head/Shaft while keeping Rotation hidden,
+  // and repeated idle SetVisible(false) produces zero delta flushes.
+  auto arrow = scene->CreateArrowVisual();
+  ASSERT_NE(nullptr, arrow);
+  arrow->ShowArrowHead(true);
+  arrow->ShowArrowShaft(true);
+  arrow->ShowArrowRotation(false);
+  scene->PreRender();
+
+  const auto arrowBatch = scene->LastFlushedBatch();
+  bool foundHead = false;
+  bool foundShaft = false;
+  for (const auto &nu : arrowBatch.nodes)
+  {
+    if (nu.node_id == static_cast<uint64_t>(arrow->Head()->Id()))
+    {
+      foundHead = true;
+      EXPECT_EQ(static_cast<uint64_t>(arrow->Id()), nu.parent_id);
+      // SetOrigin(0,0,-0.5) with scale (0.1,0.1,0.25) -> raw z = +0.125
+      EXPECT_NEAR(0.125, nu.local_pose.pz, 1e-5);
+    }
+    else if (nu.node_id == static_cast<uint64_t>(arrow->Shaft()->Id()))
+    {
+      foundShaft = true;
+      EXPECT_EQ(static_cast<uint64_t>(arrow->Id()), nu.parent_id);
+      // SetOrigin(0,0,0.5) with scale (0.05,0.05,0.5) -> raw z = -0.25
+      EXPECT_NEAR(-0.25, nu.local_pose.pz, 1e-5);
+    }
+  }
+  EXPECT_TRUE(foundHead);
+  EXPECT_TRUE(foundShaft);
+
+  // First SetVisible(false) hides arrow + Head + Shaft
+  arrow->SetVisible(false);
+  scene->PreRender();
+  const auto hideBatch = scene->LastFlushedBatch();
+  bool hidHead = false;
+  bool hidShaft = false;
+  for (const auto &vf : hideBatch.visual_flags)
+  {
+    if (vf.visual_id == static_cast<uint64_t>(arrow->Head()->Id()))
+      hidHead = (!vf.visible && (vf.mask_bits & remote::kVisualFlagVisible));
+    if (vf.visual_id == static_cast<uint64_t>(arrow->Shaft()->Id()))
+      hidShaft = (!vf.visible && (vf.mask_bits & remote::kVisualFlagVisible));
+  }
+  EXPECT_TRUE(hidHead);
+  EXPECT_TRUE(hidShaft);
+
+  // Repeated idle SetVisible(false) must NOT emit any delta batch
+  const uint64_t flushAfterHide = scene->FlushCount();
+  arrow->SetVisible(false);
+  arrow->SetVisible(false);
+  scene->PreRender();
+  EXPECT_EQ(flushAfterHide, scene->FlushCount());
+
+  // SetVisible(true) shows Head & Shaft while Rotation ends hidden AFTER arrow
+  arrow->SetVisible(true);
+  scene->PreRender();
+  const auto showBatch = scene->LastFlushedBatch();
+  int arrowIdx = -1;
+  int rotIdx = -1;
+  bool rotVisibleFinal = true;
+  bool showedHead = false;
+  bool showedShaft = false;
+  for (size_t i = 0; i < showBatch.visual_flags.size(); ++i)
+  {
+    const auto &vf = showBatch.visual_flags[i];
+    if (vf.visual_id == static_cast<uint64_t>(arrow->Id()))
+      arrowIdx = static_cast<int>(i);
+    else if (vf.visual_id == static_cast<uint64_t>(arrow->Head()->Id()))
+      showedHead = vf.visible;
+    else if (vf.visual_id == static_cast<uint64_t>(arrow->Shaft()->Id()))
+      showedShaft = vf.visible;
+    else if (vf.visual_id == static_cast<uint64_t>(arrow->Rotation()->Id()))
+    {
+      rotIdx = static_cast<int>(i);
+      rotVisibleFinal = vf.visible;
+    }
+  }
+  EXPECT_TRUE(showedHead);
+  EXPECT_TRUE(showedShaft);
+  EXPECT_GE(arrowIdx, 0);
+  EXPECT_GT(rotIdx, arrowIdx);
+  EXPECT_FALSE(rotVisibleFinal);
 
   eng->Destroy();
 }

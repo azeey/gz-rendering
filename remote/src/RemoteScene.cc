@@ -94,9 +94,17 @@ class gz::rendering::RemoteScenePrivate
   public: std::unordered_map<uint64_t, std::weak_ptr<RemoteCamera>>
               camerasById;
 
-  // Sensor batching accumulation
+  // Sensor batching accumulation & reusable zero-copy buffers
   public: double activeBatchSimTime = 0.0;
   public: std::vector<RemoteSensorPtr> queuedBatchSensors;
+  public: std::mutex sensorBatchMtx;
+  public: std::vector<std::pair<uint64_t, RemoteSensorPtr>>
+              reusableTargetSensors;
+  public: remote::SensorBatchTrigger reusableSensorTrig;
+  public: remote::SensorBatchResult reusableSensorResult;
+
+  // Rate limit for on-demand SyncSceneMeta refreshes inside VisualAt()
+  public: std::chrono::steady_clock::time_point lastVisualAtMetaRefresh{};
 };
 
 //////////////////////////////////////////////////
@@ -429,6 +437,20 @@ void RemoteScene::QueueVisualFlagsUpdate(
     const remote::VisualFlagsUpdate &_flags)
 {
   std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+  // Coalesce repeated identical-mask flag updates for the same visual (e.g.
+  // BaseArrowVisual cascading SetVisible(true) then overriding Rotation back to
+  // false), moving the latest update to the back to preserve apply order.
+  for (auto it = this->dataPtr->dirtyVisualFlags.begin();
+       it != this->dataPtr->dirtyVisualFlags.end(); ++it)
+  {
+    if (it->visual_id == _flags.visual_id &&
+        it->entity_id == _flags.entity_id &&
+        it->mask_bits == _flags.mask_bits)
+    {
+      this->dataPtr->dirtyVisualFlags.erase(it);
+      break;
+    }
+  }
   this->dataPtr->dirtyVisualFlags.push_back(_flags);
 }
 
@@ -546,22 +568,18 @@ void RemoteScene::FlushSceneDeltas()
         continue;
       remote::TransformUpdate tu;
       tu.node_id = nid;
-      if (auto p = node->Parent())
-      {
-        const uint64_t pid = static_cast<uint64_t>(p->Id());
-        tu.parent_id = (pid == rootId) ? 0ull : pid;
-      }
+      math::Pose3d wirePose;
+      math::Vector3d wireScale;
+      node->ComputeWireTransform(rootId, tu.parent_id, wirePose, wireScale);
       tu.reparent = (this->dataPtr->dirtyReparents.count(nid) > 0);
-      const math::Pose3d lp = node->LocalPose();
-      tu.local_pose.px = lp.Pos().X();
-      tu.local_pose.py = lp.Pos().Y();
-      tu.local_pose.pz = lp.Pos().Z();
-      tu.local_pose.qx = lp.Rot().X();
-      tu.local_pose.qy = lp.Rot().Y();
-      tu.local_pose.qz = lp.Rot().Z();
-      tu.local_pose.qw = lp.Rot().W();
-      const math::Vector3d sc = node->LocalScale();
-      tu.local_scale = {sc.X(), sc.Y(), sc.Z()};
+      tu.local_pose.px = wirePose.Pos().X();
+      tu.local_pose.py = wirePose.Pos().Y();
+      tu.local_pose.pz = wirePose.Pos().Z();
+      tu.local_pose.qx = wirePose.Rot().X();
+      tu.local_pose.qy = wirePose.Rot().Y();
+      tu.local_pose.qz = wirePose.Rot().Z();
+      tu.local_pose.qw = wirePose.Rot().W();
+      tu.local_scale = {wireScale.X(), wireScale.Y(), wireScale.Z()};
       batch.transforms.push_back(tu);
     }
     this->dataPtr->dirtyCreates.clear();
@@ -817,10 +835,38 @@ bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
   if (!transport->CallSceneMeta(eng->SessionName(), req, rep, 3000))
     return false;
 
+  auto isValidAabb = [](const math::Vector3d &_mn, const math::Vector3d &_mx)
+  {
+    if (!_mn.IsFinite() || !_mx.IsFinite())
+      return false;
+    if (_mn.X() > _mx.X() || _mn.Y() > _mx.Y() || _mn.Z() > _mx.Z())
+      return false;
+    return !(_mn == math::Vector3d::Zero && _mx == math::Vector3d::Zero);
+  };
+
+  struct MirroredSyncItem
+  {
+    RemoteVisualPtr vis;
+    uint64_t remoteVisualId = 0;
+    uint64_t remoteParentId = 0;
+    math::Pose3d worldPose;
+    bool hasValidWorldAabb = false;
+    math::AxisAlignedBox worldAabb;
+    bool hasValidLocalAabb = false;
+    math::AxisAlignedBox localAabb;
+  };
+
   _outMeta.reserve(rep.entries.size());
+  std::vector<MirroredSyncItem> syncItems;
+  syncItems.reserve(rep.entries.size());
+  std::unordered_map<uint64_t, math::Pose3d> worldPoseByRemoteId;
+  worldPoseByRemoteId.reserve(rep.entries.size());
+
   uint32_t metaVisuals = 0;
   uint32_t metaLights = 0;
   uint32_t metaSensors = 0;
+
+  // Pass 1: Build output metadata and ensure every mirrored visual exists.
   for (const auto &e : rep.entries)
   {
     if (e.is_visual)
@@ -829,6 +875,7 @@ bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
       ++metaLights;
     else
       ++metaSensors;
+
     remote::RemoteEntityMeta meta;
     meta.entity_id = e.entity_id;
     meta.visual_id = e.visual_id;
@@ -842,10 +889,25 @@ bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
     meta.aabb = math::AxisAlignedBox(meta.aabb_min, meta.aabb_max);
     meta.is_visual = e.is_visual;
     meta.is_light = e.is_light;
+    meta.local_aabb_min.Set(
+        e.local_aabb_min.x, e.local_aabb_min.y, e.local_aabb_min.z);
+    meta.local_aabb_max.Set(
+        e.local_aabb_max.x, e.local_aabb_max.y, e.local_aabb_max.z);
+    const bool validWorldAabb = isValidAabb(meta.aabb_min, meta.aabb_max);
+    const bool validLocalAabb =
+        e.has_local_aabb && isValidAabb(meta.local_aabb_min, meta.local_aabb_max);
+    meta.has_local_aabb = validLocalAabb;
+    if (validLocalAabb)
+    {
+      meta.local_aabb = math::AxisAlignedBox(
+          meta.local_aabb_min, meta.local_aabb_max);
+    }
     _outMeta.push_back(meta);
 
     if (!e.is_visual)
       continue;
+
+    worldPoseByRemoteId[e.visual_id] = meta.world_pose;
 
     // Create or update lightweight local mirror visual (zero mesh/texture IPC)
     RemoteVisualPtr vis;
@@ -877,17 +939,103 @@ bool RemoteScene::SyncSceneMeta(std::vector<remote::RemoteEntityMeta> &_outMeta)
       if (e.entity_id != 0)
         vis->SetUserData("gazebo-entity", e.entity_id);
       this->RegisterVisual(vis);
-      if (this->dataPtr->rootVisual)
-        this->dataPtr->rootVisual->AddChild(vis);
 
       std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
       this->dataPtr->mirroredByRemoteVisualId[e.visual_id] = vis;
       if (e.entity_id != 0)
         this->dataPtr->mirroredByEntityId[e.entity_id] = vis;
     }
-    vis->SetMirroredLocalPose(meta.world_pose);
-    vis->SetCachedBoundingBox(meta.aabb);
+    else if (e.entity_id != 0 && vis->RemoteEntityId() != e.entity_id)
+    {
+      vis->SetRemoteEntityId(e.entity_id);
+      vis->SetUserData("gazebo-entity", e.entity_id);
+      std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+      this->dataPtr->mirroredByEntityId[e.entity_id] = vis;
+    }
+
+    MirroredSyncItem item;
+    item.vis = vis;
+    item.remoteVisualId = e.visual_id;
+    item.remoteParentId = e.parent_id;
+    item.worldPose = meta.world_pose;
+    item.hasValidWorldAabb = validWorldAabb;
+    item.worldAabb = meta.aabb;
+    item.hasValidLocalAabb = validLocalAabb;
+    item.localAabb = meta.local_aabb;
+    syncItems.push_back(std::move(item));
   }
+
+  // Snapshot mirror map so Pass 2 can wire hierarchy without holding dirtyMtx
+  // across AddChild() / MarkNonMirroredDescendantsDirty().
+  std::unordered_map<uint64_t, RemoteVisualPtr> mirrorLookup;
+  {
+    std::lock_guard<std::mutex> lk(this->dataPtr->dirtyMtx);
+    mirrorLookup = this->dataPtr->mirroredByRemoteVisualId;
+  }
+
+  // Pass 2: Reconstruct model -> link -> visual parent-child hierarchy, compute
+  // exact relative local poses, and apply separate world & local AABBs.
+  for (const auto &item : syncItems)
+  {
+    RemoteVisualPtr desiredParent = this->dataPtr->rootVisual;
+    bool hasMirroredParent = false;
+    if (item.remoteParentId != 0 && item.remoteParentId != item.remoteVisualId)
+    {
+      auto pit = mirrorLookup.find(item.remoteParentId);
+      if (pit != mirrorLookup.end() && pit->second)
+      {
+        // Guard against cycles in malformed metadata
+        bool createsCycle = false;
+        NodePtr anc = pit->second;
+        for (int depth = 0; anc && depth < 64; ++depth)
+        {
+          if (anc == item.vis)
+          {
+            createsCycle = true;
+            break;
+          }
+          anc = anc->Parent();
+        }
+        if (!createsCycle)
+        {
+          desiredParent = pit->second;
+          hasMirroredParent = true;
+        }
+      }
+    }
+
+    if (item.vis->Parent() != desiredParent)
+    {
+      if (item.vis->Parent())
+        item.vis->RemoveParent();
+      if (desiredParent)
+        desiredParent->AddChild(item.vis);
+    }
+
+    if (hasMirroredParent)
+    {
+      math::Pose3d parentWorld = desiredParent->WorldPose();
+      auto wpIt = worldPoseByRemoteId.find(item.remoteParentId);
+      if (wpIt != worldPoseByRemoteId.end())
+        parentWorld = wpIt->second;
+      item.vis->SetMirroredLocalPose(parentWorld.Inverse() * item.worldPose);
+    }
+    else
+    {
+      item.vis->SetMirroredLocalPose(item.worldPose);
+    }
+
+    if (item.hasValidWorldAabb)
+      item.vis->SetCachedWorldBoundingBox(item.worldAabb);
+    else
+      item.vis->ClearCachedWorldBoundingBox();
+
+    if (item.hasValidLocalAabb)
+      item.vis->SetCachedLocalBoundingBox(item.localAabb);
+    else
+      item.vis->ClearCachedLocalBoundingBox();
+  }
+
   this->dataPtr->mirroredVisualCount.store(
       metaVisuals, std::memory_order_release);
   this->dataPtr->mirroredLightCount.store(
@@ -988,17 +1136,31 @@ bool RemoteScene::ExecuteSensorBatch(
   if (!transport || !transport->IsOpen())
     return false;
 
-  std::unordered_map<uint64_t, RemoteSensorPtr> targetSensors;
+  std::lock_guard<std::mutex> batchLk(this->dataPtr->sensorBatchMtx);
+  auto &targets = this->dataPtr->reusableTargetSensors;
+  targets.clear();
+
+  auto addTarget = [&targets](const RemoteSensorPtr &_rs)
+  {
+    if (!_rs || _rs->IsRemoteViewportCamera())
+      return;
+    const uint64_t sid = static_cast<uint64_t>(_rs->Id());
+    for (const auto &kv : targets)
+    {
+      if (kv.first == sid)
+        return;
+    }
+    targets.emplace_back(sid, _rs);
+  };
+
   if (_sensorNames.empty())
   {
     if (this->dataPtr->sensors)
     {
       for (unsigned int i = 0; i < this->dataPtr->sensors->Size(); ++i)
       {
-        auto rs = std::dynamic_pointer_cast<RemoteSensor>(
-            this->dataPtr->sensors->GetByIndex(i));
-        if (rs && !rs->IsRemoteViewportCamera())
-          targetSensors[static_cast<uint64_t>(rs->Id())] = rs;
+        addTarget(std::dynamic_pointer_cast<RemoteSensor>(
+            this->dataPtr->sensors->GetByIndex(i)));
       }
     }
   }
@@ -1006,35 +1168,42 @@ bool RemoteScene::ExecuteSensorBatch(
   {
     for (const auto &sname : _sensorNames)
     {
-      auto rs = std::dynamic_pointer_cast<RemoteSensor>(
-          this->SensorByName(sname));
-      if (rs && !rs->IsRemoteViewportCamera())
-        targetSensors[static_cast<uint64_t>(rs->Id())] = rs;
+      addTarget(std::dynamic_pointer_cast<RemoteSensor>(
+          this->SensorByName(sname)));
     }
   }
 
-  if (targetSensors.empty())
+  if (targets.empty())
     return true;
 
-  remote::SensorBatchTrigger trig;
+  auto &trig = this->dataPtr->reusableSensorTrig;
   trig.client_id = eng->ClientId();
   trig.world_epoch = eng->WorldEpoch();
   trig.batch_seq =
       this->dataPtr->sensorBatchSeq.fetch_add(1, std::memory_order_relaxed) + 1;
   trig.sim_time = std::chrono::duration<double>(_simTime).count();
-  trig.items.reserve(targetSensors.size());
-  for (const auto &[sid, rs] : targetSensors)
+  trig.items.clear();
+  trig.items.reserve(targets.size());
+  for (const auto &[sid, rs] : targets)
+  {
+    (void)sid;
     trig.items.push_back(rs->ToTriggerItem());
+  }
 
-  remote::SensorBatchResult res;
+  auto &res = this->dataPtr->reusableSensorResult;
   if (!transport->CallSensorBatch(eng->SessionName(), trig, res, 10000))
     return false;
 
-  for (const auto &item : res.results)
+  for (auto &item : res.results)
   {
-    auto it = targetSensors.find(item.sensor_id);
-    if (it != targetSensors.end() && it->second)
-      it->second->ApplyBatchResult(item);
+    for (const auto &[sid, rs] : targets)
+    {
+      if (sid == item.sensor_id && rs)
+      {
+        rs->ApplyBatchResultMutable(item);
+        break;
+      }
+    }
   }
   return true;
 }
@@ -1050,23 +1219,26 @@ bool RemoteScene::ExecuteSingleSensor(RemoteSensor *_sensor)
   if (!transport || !transport->IsOpen())
     return false;
 
-  remote::SensorBatchTrigger trig;
+  std::lock_guard<std::mutex> batchLk(this->dataPtr->sensorBatchMtx);
+  auto &trig = this->dataPtr->reusableSensorTrig;
   trig.client_id = eng->ClientId();
   trig.world_epoch = eng->WorldEpoch();
   trig.batch_seq =
       this->dataPtr->sensorBatchSeq.fetch_add(1, std::memory_order_relaxed) + 1;
   trig.sim_time = std::chrono::duration<double>(this->Time()).count();
+  trig.items.clear();
   trig.items.push_back(_sensor->ToTriggerItem());
 
-  remote::SensorBatchResult res;
+  auto &res = this->dataPtr->reusableSensorResult;
   if (!transport->CallSensorBatch(eng->SessionName(), trig, res, 10000))
     return false;
 
-  for (const auto &item : res.results)
+  const uint64_t targetId = static_cast<uint64_t>(_sensor->Id());
+  for (auto &item : res.results)
   {
-    if (item.sensor_id == static_cast<uint64_t>(_sensor->Id()))
+    if (item.sensor_id == targetId)
     {
-      _sensor->ApplyBatchResult(item);
+      _sensor->ApplyBatchResultMutable(item);
       return true;
     }
   }
@@ -1150,8 +1322,74 @@ VisualPtr RemoteScene::VisualAt(
   if (!this->PerformRayPick(req, rep) || !rep.hit)
     return nullptr;
 
-  return this->FindVisualByRemoteIdOrEntity(
+  auto maybeRefreshMeta = [this]() -> bool
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (this->dataPtr->lastVisualAtMetaRefresh.time_since_epoch().count() > 0 &&
+        (now - this->dataPtr->lastVisualAtMetaRefresh) <
+            std::chrono::milliseconds(250))
+    {
+      return false;
+    }
+    this->dataPtr->lastVisualAtMetaRefresh = now;
+    std::vector<remote::RemoteEntityMeta> tmp;
+    return this->SyncSceneMeta(tmp);
+  };
+
+  VisualPtr vis = this->FindVisualByRemoteIdOrEntity(
       rep.visual_id, rep.entity_id, rep.visual_name);
+  if (!vis && this->IsOverlayClient() && maybeRefreshMeta())
+  {
+    vis = this->FindVisualByRemoteIdOrEntity(
+        rep.visual_id, rep.entity_id, rep.visual_name);
+  }
+  if (!vis)
+    return nullptr;
+
+  auto rvis = std::dynamic_pointer_cast<RemoteVisual>(vis);
+  if (rvis && rvis->IsMirrored())
+  {
+    // If ray-pick landed on an entity-less sub-visual (e.g. SceneManager's
+    // "<name>_geom" child created for offset geometries/planes), walk up to
+    // the nearest mirrored ancestor visual with "gazebo-entity" user data so
+    // MouseDrag (visual->Parent() == link) and SelectEntities work cleanly.
+    // Non-mirrored GUI visuals (e.g. GizmoVisual axes) are never altered.
+    if (!rvis->HasUserData("gazebo-entity"))
+    {
+      NodePtr cur = rvis->Parent();
+      while (cur && cur != this->dataPtr->rootVisual)
+      {
+        auto pv = std::dynamic_pointer_cast<RemoteVisual>(cur);
+        if (pv && pv->IsMirrored() && pv->HasUserData("gazebo-entity"))
+        {
+          vis = pv;
+          rvis = pv;
+          break;
+        }
+        cur = cur->Parent();
+      }
+    }
+
+    // If async mesh loading meant local_aabb wasn't ready at initial sync,
+    // refresh SceneMeta once on click so LocalBoundingBox() is immediately exact.
+    if (this->IsOverlayClient())
+    {
+      RemoteVisualPtr topVis = rvis;
+      NodePtr cur = rvis;
+      while (cur && cur->Parent() && cur->Parent() != this->dataPtr->rootVisual)
+        cur = cur->Parent();
+      if (auto tv = std::dynamic_pointer_cast<RemoteVisual>(cur))
+        topVis = tv;
+
+      if (!rvis->HasCachedLocalBoundingBox() ||
+          (topVis && !topVis->HasCachedLocalBoundingBox()))
+      {
+        maybeRefreshMeta();
+      }
+    }
+  }
+
+  return vis;
 }
 
 //////////////////////////////////////////////////

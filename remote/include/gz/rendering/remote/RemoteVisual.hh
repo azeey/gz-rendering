@@ -89,11 +89,50 @@ namespace gz
       // Documentation inherited
       public: virtual void Destroy() override;
 
-      /// \brief Set cached AABB from SceneMeta mirror.
+      /// \brief Set cached world-space AABB from SceneMeta mirror.
       public: void SetCachedBoundingBox(const math::AxisAlignedBox &_box)
       {
-        this->cachedBounds = _box;
-        this->hasCachedBounds = true;
+        this->SetCachedWorldBoundingBox(_box);
+      }
+
+      /// \brief Set cached world-space AABB from SceneMeta mirror.
+      public: void SetCachedWorldBoundingBox(const math::AxisAlignedBox &_box)
+      {
+        this->cachedWorldBounds = _box;
+        this->hasCachedWorldBounds = true;
+      }
+
+      /// \brief Clear cached world-space AABB.
+      public: void ClearCachedWorldBoundingBox()
+      {
+        this->cachedWorldBounds = math::AxisAlignedBox();
+        this->hasCachedWorldBounds = false;
+      }
+
+      /// \brief True if a valid world-space AABB is cached.
+      public: bool HasCachedWorldBoundingBox() const
+      {
+        return this->hasCachedWorldBounds;
+      }
+
+      /// \brief Set cached visual-local-space AABB from SceneMeta mirror.
+      public: void SetCachedLocalBoundingBox(const math::AxisAlignedBox &_box)
+      {
+        this->cachedLocalBounds = _box;
+        this->hasCachedLocalBounds = true;
+      }
+
+      /// \brief Clear cached visual-local-space AABB.
+      public: void ClearCachedLocalBoundingBox()
+      {
+        this->cachedLocalBounds = math::AxisAlignedBox();
+        this->hasCachedLocalBounds = false;
+      }
+
+      /// \brief True if a valid local-space AABB is cached.
+      public: bool HasCachedLocalBoundingBox() const
+      {
+        return this->hasCachedLocalBounds;
       }
 
       /// \brief Serialize visual into a Wire Protocol v2 NodeUpsert.
@@ -107,13 +146,15 @@ namespace gz
       private: RemoteVisualPtr SharedThis();
       private: void BoundsHelper(
                    math::AxisAlignedBox &_box, bool _local,
-                   const math::Pose3d &_pose) const;
+                   const math::Pose3d &_rootPose, bool _isRoot = true) const;
 
       protected: RemoteGeometryStorePtr geometries;
       protected: bool visible = true;
       protected: bool isStatic = false;
-      protected: math::AxisAlignedBox cachedBounds;
-      protected: bool hasCachedBounds = false;
+      protected: math::AxisAlignedBox cachedWorldBounds;
+      protected: bool hasCachedWorldBounds = false;
+      protected: math::AxisAlignedBox cachedLocalBounds;
+      protected: bool hasCachedLocalBounds = false;
 
       private: friend class RemoteScene;
     };

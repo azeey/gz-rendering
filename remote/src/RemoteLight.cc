@@ -125,18 +125,20 @@ remote::LightUpsert RemoteLight::ToWire() const
 {
   remote::LightUpsert out;
   out.light_id = static_cast<uint64_t>(this->id);
-  if (auto p = this->parent.lock())
-    out.parent_id = static_cast<uint64_t>(p->Id());
+  const uint64_t rootId = (this->scene && this->scene->RootVisual())
+      ? static_cast<uint64_t>(this->scene->RootVisual()->Id()) : 0ull;
+  math::Pose3d wirePose;
+  math::Vector3d wireScale;
+  this->ComputeWireTransform(rootId, out.parent_id, wirePose, wireScale);
   out.name = this->name;
   out.kind = this->lightKind;
-  const math::Pose3d lp = this->LocalPose();
-  out.local_pose.px = lp.Pos().X();
-  out.local_pose.py = lp.Pos().Y();
-  out.local_pose.pz = lp.Pos().Z();
-  out.local_pose.qx = lp.Rot().X();
-  out.local_pose.qy = lp.Rot().Y();
-  out.local_pose.qz = lp.Rot().Z();
-  out.local_pose.qw = lp.Rot().W();
+  out.local_pose.px = wirePose.Pos().X();
+  out.local_pose.py = wirePose.Pos().Y();
+  out.local_pose.pz = wirePose.Pos().Z();
+  out.local_pose.qx = wirePose.Rot().X();
+  out.local_pose.qy = wirePose.Rot().Y();
+  out.local_pose.qz = wirePose.Rot().Z();
+  out.local_pose.qw = wirePose.Rot().W();
   out.direction.x = static_cast<float>(this->direction.X());
   out.direction.y = static_cast<float>(this->direction.Y());
   out.direction.z = static_cast<float>(this->direction.Z());

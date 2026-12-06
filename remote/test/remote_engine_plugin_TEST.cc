@@ -18,8 +18,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,6 +34,7 @@
 #include "gz/rendering/RenderEngine.hh"
 #include "gz/rendering/RenderingIface.hh"
 #include "gz/rendering/Scene.hh"
+#include "gz/rendering/WireBox.hh"
 #include "gz/rendering/remote/RemoteProtocol.hh"
 #include "gz/rendering/remote/RemoteTransport.hh"
 #include "gz/rendering/remote/RemoteViewportInterface.hh"
@@ -571,5 +574,392 @@ TEST(RemoteEnginePluginTest, LoadPluginAndLoopbackRpcEndToEnd)
 
   rendering::unloadEngine("remote");
   vpWriter.Close(true);
+  server.Close();
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteEnginePluginTest, DirectShmSensorsAndOverlayHierarchySelection)
+{
+  const std::string session = "ut_overlay_hier";
+  const std::string endpoint = "tcp/127.0.0.1:27452";
+
+  remote::RemoteTransport server;
+  ASSERT_TRUE(server.Open(endpoint, /*_listenMode=*/true));
+
+  std::mutex batchMtx;
+  std::vector<remote::SceneDeltaBatch> receivedBatches;
+
+  ASSERT_TRUE(server.DeclareQueryable(
+      remote::topics::HandshakeQuery(session),
+      [](const uint8_t *_data, size_t _len, std::vector<uint8_t> &_rep)
+      {
+        remote::HandshakeRequest req;
+        if (!remote::Decode(_data, _len, req))
+          return false;
+        remote::HandshakeReply rep;
+        rep.accepted = 1;
+        rep.authoritative_present = 1;
+        rep.client_id = 11;
+        rep.world_epoch = 3;
+        rep.supported_transports = remote::kTransportShm;
+        rep.backend_name = "mock-hier-server";
+        _rep = remote::Encode(rep);
+        return true;
+      }));
+
+  ASSERT_TRUE(server.DeclareSubscriber(
+      remote::topics::SceneDeltaPub(session),
+      [&batchMtx, &receivedBatches](const uint8_t *_data, size_t _len, bool)
+      {
+        remote::SceneDeltaBatch b;
+        if (remote::Decode(_data, _len, b))
+        {
+          std::lock_guard<std::mutex> lk(batchMtx);
+          receivedBatches.push_back(std::move(b));
+        }
+      }));
+
+  // Return out-of-order 3-level hierarchy (model -> link -> visual -> _geom)
+  // plus a second model lacking explicit local_aabb to verify fallback bounds.
+  ASSERT_TRUE(server.DeclareQueryable(
+      remote::topics::SceneMetaQuery(session),
+      [](const uint8_t *_data, size_t _len, std::vector<uint8_t> &_rep)
+      {
+        remote::SceneMetaRequest req;
+        if (!remote::Decode(_data, _len, req))
+          return false;
+        remote::SceneMetaReply rep;
+        rep.world_epoch = 3;
+        rep.latest_seq = 5;
+        rep.authoritative_present = 1;
+
+        // Child _geom first (out of order! entity_id = 0, parent = 503)
+        remote::SceneMetaEntry geom;
+        geom.entity_id = 0;
+        geom.visual_id = 504;
+        geom.parent_id = 503;
+        geom.name = "box_visual_geom";
+        geom.world_pose.px = 5.0;
+        geom.world_pose.py = 2.0;
+        geom.world_pose.pz = 1.0;
+        geom.has_local_aabb = true;
+        geom.local_aabb_min = {-0.5, -0.5, -0.5};
+        geom.local_aabb_max = {0.5, 0.5, 0.5};
+        rep.entries.push_back(geom);
+
+        // Visual (entity_id = 103, parent = 502)
+        remote::SceneMetaEntry vis;
+        vis.entity_id = 103;
+        vis.visual_id = 503;
+        vis.parent_id = 502;
+        vis.name = "box_visual";
+        vis.world_pose.px = 5.0;
+        vis.world_pose.py = 2.0;
+        vis.world_pose.pz = 1.0;
+        vis.aabb_min = {4.5, 1.5, 0.5};
+        vis.aabb_max = {5.5, 2.5, 1.5};
+        vis.has_local_aabb = true;
+        vis.local_aabb_min = {-0.5, -0.5, -0.5};
+        vis.local_aabb_max = {0.5, 0.5, 0.5};
+        rep.entries.push_back(vis);
+
+        // Link (entity_id = 102, parent = 501)
+        remote::SceneMetaEntry link;
+        link.entity_id = 102;
+        link.visual_id = 502;
+        link.parent_id = 501;
+        link.name = "box_link";
+        link.world_pose.px = 5.0;
+        link.world_pose.py = 2.0;
+        link.world_pose.pz = 1.0;
+        link.has_local_aabb = false;
+        rep.entries.push_back(link);
+
+        // Model last (entity_id = 101, parent = 0)
+        remote::SceneMetaEntry model;
+        model.entity_id = 101;
+        model.visual_id = 501;
+        model.parent_id = 0;
+        model.name = "box_model";
+        model.world_pose.px = 5.0;
+        model.world_pose.py = 2.0;
+        model.world_pose.pz = 1.0;
+        model.aabb_min = {4.5, 1.5, 0.5};
+        model.aabb_max = {5.5, 2.5, 1.5};
+        model.has_local_aabb = true;
+        model.local_aabb_min = {-0.5, -0.5, -0.5};
+        model.local_aabb_max = {0.5, 0.5, 0.5};
+        rep.entries.push_back(model);
+
+        // Model 2 without local_aabb (tests inverse-world fallback)
+        remote::SceneMetaEntry fallbackModel;
+        fallbackModel.entity_id = 201;
+        fallbackModel.visual_id = 601;
+        fallbackModel.parent_id = 0;
+        fallbackModel.name = "fallback_model";
+        fallbackModel.world_pose.px = 10.0;
+        fallbackModel.world_pose.py = -3.0;
+        fallbackModel.world_pose.pz = 2.0;
+        fallbackModel.aabb_min = {9.0, -4.0, 1.0};
+        fallbackModel.aabb_max = {11.0, -2.0, 3.0};
+        fallbackModel.has_local_aabb = false;
+        rep.entries.push_back(fallbackModel);
+
+        _rep = remote::Encode(rep);
+        return true;
+      }));
+
+  // RayPick hits _geom sub-visual (entity_id = 0, visual_id = 504)
+  ASSERT_TRUE(server.DeclareQueryable(
+      remote::topics::RayPickQuery(session),
+      [](const uint8_t *_data, size_t _len, std::vector<uint8_t> &_rep)
+      {
+        remote::RayPickRequest req;
+        if (!remote::Decode(_data, _len, req))
+          return false;
+        remote::RayPickReply rep;
+        rep.hit = 1;
+        rep.entity_id = 0;
+        rep.visual_id = 504;
+        rep.hit_pos[0] = 4.5;
+        rep.hit_pos[1] = 2.0;
+        rep.hit_pos[2] = 1.0;
+        rep.distance = 3.0;
+        rep.visual_name = "box_visual_geom";
+        _rep = remote::Encode(rep);
+        return true;
+      }));
+
+  // Zero-copy DirectQueryable for SensorBatch (>4 KB payload exercises Zenoh SHM)
+  ASSERT_TRUE(server.DeclareDirectQueryable(
+      remote::topics::SensorBatchQuery(session),
+      [](const uint8_t *_data, size_t _len,
+         const remote::RemoteTransport::DirectReplySink &_reply)
+      {
+        remote::SensorBatchTrigger trig;
+        if (!remote::Decode(_data, _len, trig))
+          return;
+        remote::SensorBatchResult res;
+        res.world_epoch = trig.world_epoch;
+        res.batch_seq = trig.batch_seq;
+        res.sim_time = trig.sim_time;
+        for (const auto &it : trig.items)
+        {
+          remote::SensorResultItem r;
+          r.sensor_id = it.sensor_id;
+          r.width = it.width > 0 ? it.width : 64;
+          r.height = it.height > 0 ? it.height : 64;
+          r.output_mask = it.output_mask;
+          const size_t n = static_cast<size_t>(r.width) * r.height;
+          if (it.output_mask & remote::kSensorOutRgb)
+          {
+            r.pixel_format = static_cast<uint32_t>(PF_R8G8B8);
+            r.rgb_data.resize(n * 3u);
+            for (size_t i = 0; i < n; ++i)
+            {
+              r.rgb_data[i * 3 + 0] = 12u;
+              r.rgb_data[i * 3 + 1] = 34u;
+              r.rgb_data[i * 3 + 2] = 56u;
+            }
+          }
+          if (it.output_mask & remote::kSensorOutDepth)
+            r.depth_data.assign(n, 4.0f);
+          res.results.push_back(std::move(r));
+        }
+        _reply.SendSensorBatchResult(res);
+      }));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  std::map<std::string, std::string> params = {
+      {"endpoint", endpoint},
+      {"session", session},
+      {"connect_timeout_ms", "2000"}};
+  RenderEngine *eng = rendering::engine("remote", params);
+  ASSERT_NE(nullptr, eng);
+  auto scene = eng->CreateScene("hier_scene");
+  ASSERT_NE(nullptr, scene);
+  auto sceneIface =
+      std::dynamic_pointer_cast<remote::RemoteSceneInterface>(scene);
+  ASSERT_NE(nullptr, sceneIface);
+
+  // 1. Out-of-order SceneMeta reconstructs full model -> link -> visual -> _geom
+  std::vector<remote::RemoteEntityMeta> metas;
+  ASSERT_TRUE(sceneIface->SyncSceneMeta(metas));
+  ASSERT_EQ(5u, metas.size());
+
+  auto modelVis = scene->VisualByName("box_model");
+  auto linkVis = scene->VisualByName("box_link");
+  auto leafVis = scene->VisualByName("box_visual");
+  auto geomVis = scene->VisualByName("box_visual_geom");
+  auto fallbackVis = scene->VisualByName("fallback_model");
+  ASSERT_NE(nullptr, modelVis);
+  ASSERT_NE(nullptr, linkVis);
+  ASSERT_NE(nullptr, leafVis);
+  ASSERT_NE(nullptr, geomVis);
+  ASSERT_NE(nullptr, fallbackVis);
+
+  EXPECT_EQ(scene->RootVisual(), modelVis->Parent());
+  EXPECT_EQ(modelVis, linkVis->Parent());
+  EXPECT_EQ(linkVis, leafVis->Parent());
+  EXPECT_EQ(leafVis, geomVis->Parent());
+  EXPECT_EQ(math::Vector3d(5.0, 2.0, 1.0), leafVis->WorldPosition());
+  EXPECT_EQ(102u, std::get<uint64_t>(leafVis->Parent()->UserData("gazebo-entity")));
+
+  // 2. VisualAt hitting _geom (entity_id=0) resolves up to box_visual (103)
+  auto cam = scene->CreateCamera("pick_cam");
+  cam->SetImageWidth(64);
+  cam->SetImageHeight(64);
+  scene->RootVisual()->AddChild(cam);
+  auto picked = scene->VisualAt(cam, math::Vector2i(32, 32));
+  EXPECT_EQ(leafVis, picked);
+  ASSERT_NE(nullptr, picked->Parent());
+  EXPECT_EQ(102u, std::get<uint64_t>(picked->Parent()->UserData("gazebo-entity")));
+
+  // 3. LocalBoundingBox returns local coords (both explicit & inverse-world)
+  const auto modelLocal = modelVis->LocalBoundingBox();
+  EXPECT_NEAR(-0.5, modelLocal.Min().X(), 1e-5);
+  EXPECT_NEAR(0.5, modelLocal.Max().X(), 1e-5);
+  const auto fallbackLocal = fallbackVis->LocalBoundingBox();
+  EXPECT_NEAR(-1.0, fallbackLocal.Min().X(), 1e-5);
+  EXPECT_NEAR(1.0, fallbackLocal.Max().X(), 1e-5);
+
+  // 4. SelectEntities WireBox attached to mirrored model flattens to
+  //    parent_id = 0 at model's world pose and tracks model->SetLocalPose().
+  auto wireBox = scene->CreateWireBox();
+  wireBox->SetBox(modelVis->LocalBoundingBox());
+  auto wireBoxVis = scene->CreateVisual("selection_wirebox");
+  wireBoxVis->SetInheritScale(false);
+  wireBoxVis->AddGeometry(wireBox);
+  modelVis->AddChild(wireBoxVis);
+  scene->PreRender();
+
+  // Wait briefly for Zenoh pub/sub delivery of wireBoxVis NodeUpsert
+  bool sawFlattenedWireBox = false;
+  for (int i = 0; i < 60 && !sawFlattenedWireBox; ++i)
+  {
+    {
+      std::lock_guard<std::mutex> lk(batchMtx);
+      for (const auto &b : receivedBatches)
+      {
+        for (const auto &nu : b.nodes)
+        {
+          if (nu.node_id == static_cast<uint64_t>(wireBoxVis->Id()))
+          {
+            sawFlattenedWireBox = true;
+            EXPECT_EQ(0u, nu.parent_id);
+            EXPECT_NEAR(5.0, nu.local_pose.px, 1e-5);
+            EXPECT_NEAR(2.0, nu.local_pose.py, 1e-5);
+            EXPECT_NEAR(1.0, nu.local_pose.pz, 1e-5);
+          }
+        }
+      }
+    }
+    if (!sawFlattenedWireBox)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(sawFlattenedWireBox);
+
+  // Re-querying LocalBoundingBox with wireBoxVis attached must ignore overlay
+  const auto modelLocalAfterAttach = modelVis->LocalBoundingBox();
+  EXPECT_NEAR(-0.5, modelLocalAfterAttach.Min().X(), 1e-5);
+  EXPECT_NEAR(0.5, modelLocalAfterAttach.Max().X(), 1e-5);
+
+  // Updating mirrored model's pose (e.g. RenderUtil ECM sync) emits ZERO delta
+  // for model itself, and emits TransformUpdate for wireBoxVis at new pose!
+  size_t batchStartIdx = 0;
+  {
+    std::lock_guard<std::mutex> lk(batchMtx);
+    batchStartIdx = receivedBatches.size();
+  }
+  modelVis->SetLocalPose(math::Pose3d(8.0, -1.0, 2.5, 0.0, 0.0, 0.0));
+  scene->PreRender();
+
+  bool sawWireBoxMoved = false;
+  bool sawMirroredModelOnWire = false;
+  for (int i = 0; i < 60 && !sawWireBoxMoved; ++i)
+  {
+    {
+      std::lock_guard<std::mutex> lk(batchMtx);
+      for (size_t bi = batchStartIdx; bi < receivedBatches.size(); ++bi)
+      {
+        const auto &b = receivedBatches[bi];
+        for (const auto &tu : b.transforms)
+        {
+          if (tu.node_id == static_cast<uint64_t>(modelVis->Id()))
+            sawMirroredModelOnWire = true;
+          if (tu.node_id == static_cast<uint64_t>(wireBoxVis->Id()))
+          {
+            sawWireBoxMoved = true;
+            EXPECT_EQ(0u, tu.parent_id);
+            EXPECT_NEAR(8.0, tu.local_pose.px, 1e-5);
+            EXPECT_NEAR(-1.0, tu.local_pose.py, 1e-5);
+            EXPECT_NEAR(2.5, tu.local_pose.pz, 1e-5);
+          }
+        }
+      }
+    }
+    if (!sawWireBoxMoved)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_FALSE(sawMirroredModelOnWire);
+  EXPECT_TRUE(sawWireBoxMoved);
+
+  // 5. Direct SHM SensorBatch (>12 KB payload) + fast float-LUT RGB point cloud
+  auto rgbd = scene->CreateDepthCamera("shm_rgbd");
+  rgbd->SetImageWidth(64);
+  rgbd->SetImageHeight(64);
+  scene->RootVisual()->AddChild(rgbd);
+
+  // Run once with NO newRgbPointCloud subscriber -> DepthData returns depth
+  ASSERT_TRUE(sceneIface->ExecuteSensorBatch(
+      std::chrono::milliseconds(33), {"shm_rgbd"}));
+  ASSERT_NE(nullptr, rgbd->DepthData());
+  EXPECT_FLOAT_EQ(4.0f, rgbd->DepthData()[0]);
+  rgbd->PostRender();
+
+  // Connect newRgbPointCloud and verify zero-copy SHM + LUT point cloud
+  bool gotPc = false;
+  float pcX = 0.0f;
+  uint8_t rCh = 0, gCh = 0, bCh = 0;
+  auto pcConn = rgbd->ConnectNewRgbPointCloud(
+      [&](const float *_pc, unsigned int _w, unsigned int _h,
+          unsigned int _ch, const std::string &_fmt)
+      {
+        gotPc = (_w == 64 && _h == 64 && _ch == 4 && _fmt == "PF_FLOAT32_RGBA");
+        pcX = _pc[0];
+        uint32_t rgba = 0;
+        std::memcpy(&rgba, &_pc[3], sizeof(rgba));
+        rCh = static_cast<uint8_t>((rgba >> 24) & 0xFFu);
+        gCh = static_cast<uint8_t>((rgba >> 16) & 0xFFu);
+        bCh = static_cast<uint8_t>((rgba >> 8) & 0xFFu);
+      });
+
+  ASSERT_TRUE(sceneIface->ExecuteSensorBatch(
+      std::chrono::milliseconds(66), {"shm_rgbd"}));
+  rgbd->Render();
+  rgbd->PostRender();
+  EXPECT_TRUE(gotPc);
+  EXPECT_FLOAT_EQ(4.0f, pcX);
+  EXPECT_EQ(12u, rCh);
+  EXPECT_EQ(34u, gCh);
+  EXPECT_EQ(56u, bCh);
+
+  pcConn.reset();
+  rgbd.reset();
+  wireBox.reset();
+  wireBoxVis.reset();
+  cam.reset();
+  picked.reset();
+  modelVis.reset();
+  linkVis.reset();
+  leafVis.reset();
+  geomVis.reset();
+  fallbackVis.reset();
+  sceneIface.reset();
+  eng->DestroyScene(scene);
+  scene.reset();
+
+  rendering::unloadEngine("remote");
   server.Close();
 }

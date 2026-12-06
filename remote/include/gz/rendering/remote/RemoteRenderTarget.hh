@@ -49,6 +49,22 @@ namespace gz
                   unsigned int _width, unsigned int _height,
                   PixelFormat _srcFormat);
 
+      /// \brief Swap cached pixel buffer with caller's buffer in O(1) without
+      /// copying or reallocating (returns previous capacity to caller for reuse).
+      public: void SwapPixelData(
+                  std::vector<uint8_t> &_pixels,
+                  unsigned int _width, unsigned int _height,
+                  PixelFormat _srcFormat);
+
+      /// \brief Clear cached pixels while retaining vector capacity.
+      public: void ClearPixelData();
+
+      /// \brief Inspect cached pixel bytes directly (zero-copy read).
+      public: const std::vector<uint8_t> &PixelData() const
+      {
+        return this->cachedPixels;
+      }
+
       protected: virtual void RebuildImpl() override;
 
       private: std::vector<uint8_t> cachedPixels;

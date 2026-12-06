@@ -17,12 +17,27 @@
 #include <cmath>
 #include <limits>
 
+#include "gz/rendering/Utils.hh"
 #include "gz/rendering/remote/RemoteMaterial.hh"
 #include "gz/rendering/remote/RemoteScene.hh"
 #include "gz/rendering/remote/RemoteVisual.hh"
 
 using namespace gz;
 using namespace rendering;
+
+namespace
+{
+  bool IsValidAxisAlignedBox(const math::AxisAlignedBox &_box)
+  {
+    const auto &mn = _box.Min();
+    const auto &mx = _box.Max();
+    if (!mn.IsFinite() || !mx.IsFinite())
+      return false;
+    if (mn.X() > mx.X() || mn.Y() > mx.Y() || mn.Z() > mx.Z())
+      return false;
+    return !(mn == math::Vector3d::Zero && mx == math::Vector3d::Zero);
+  }
+}  // namespace
 
 //////////////////////////////////////////////////
 // RemoteVisual
@@ -122,15 +137,33 @@ bool RemoteVisual::Wireframe() const
 
 void RemoteVisual::SetVisible(bool _visible)
 {
-  this->visible = _visible;
-  if (!this->scene)
-    return;
-  remote::VisualFlagsUpdate f;
-  f.visual_id = this->RemoteVisualId();
-  f.entity_id = this->remoteEntityId;
-  f.mask_bits = remote::kVisualFlagVisible;
-  f.visible = _visible;
-  this->scene->QueueVisualFlagsUpdate(f);
+  if (this->visible != _visible)
+  {
+    this->visible = _visible;
+    if (this->scene)
+    {
+      remote::VisualFlagsUpdate f;
+      f.visual_id = this->RemoteVisualId();
+      f.entity_id = this->remoteEntityId;
+      f.mask_bits = remote::kVisualFlagVisible;
+      f.visible = _visible;
+      this->scene->QueueVisualFlagsUpdate(f);
+    }
+  }
+
+  // Match Ogre2Visual::SetVisible(): cascade visibility to child visuals so
+  // composite visuals (e.g. BaseArrowVisual) toggle Head/Shaft while letting
+  // overrides keep Rotation hidden.
+  if (this->children)
+  {
+    for (unsigned int i = 0; i < this->children->Size(); ++i)
+    {
+      auto childVis = std::dynamic_pointer_cast<Visual>(
+          this->children->GetByIndex(i));
+      if (childVis)
+        childVis->SetVisible(_visible);
+    }
+  }
 }
 
 void RemoteVisual::SetStatic(bool _static)
@@ -158,28 +191,117 @@ void RemoteVisual::SetVisibilityFlags(uint32_t _flags)
 
 math::AxisAlignedBox RemoteVisual::BoundingBox() const
 {
-  if (this->hasCachedBounds)
-    return this->cachedBounds;
+  if (this->hasCachedWorldBounds &&
+      IsValidAxisAlignedBox(this->cachedWorldBounds))
+  {
+    return this->cachedWorldBounds;
+  }
+  if (this->hasCachedLocalBounds &&
+      IsValidAxisAlignedBox(this->cachedLocalBounds))
+  {
+    return transformAxisAlignedBox(this->cachedLocalBounds, this->WorldPose());
+  }
   math::AxisAlignedBox box;
-  this->BoundsHelper(box, false, this->WorldPose());
+  this->BoundsHelper(box, /*_local=*/false, this->WorldPose(), /*_isRoot=*/true);
   return box;
 }
 
 math::AxisAlignedBox RemoteVisual::LocalBoundingBox() const
 {
-  if (this->hasCachedBounds)
-    return this->cachedBounds;
+  if (this->hasCachedLocalBounds &&
+      IsValidAxisAlignedBox(this->cachedLocalBounds))
+  {
+    return this->cachedLocalBounds;
+  }
+
   math::AxisAlignedBox box;
-  this->BoundsHelper(box, true, math::Pose3d::Zero);
+  this->BoundsHelper(box, /*_local=*/true, this->WorldPose(), /*_isRoot=*/true);
+  if (IsValidAxisAlignedBox(box))
+    return box;
+
+  if (this->hasCachedWorldBounds &&
+      IsValidAxisAlignedBox(this->cachedWorldBounds))
+  {
+    // Never return raw world-space bounds as local bounds; transform into
+    // this visual's local frame as a conservative fallback.
+    return transformAxisAlignedBox(
+        this->cachedWorldBounds, this->WorldPose().Inverse());
+  }
   return box;
 }
 
 void RemoteVisual::BoundsHelper(
-    math::AxisAlignedBox &_box, bool _local, const math::Pose3d &_pose) const
+    math::AxisAlignedBox &_box, bool _local,
+    const math::Pose3d &_rootPose, bool _isRoot) const
 {
+  if (this->mirrored)
+  {
+    if (!_isRoot)
+    {
+      if (_local && this->hasCachedLocalBounds &&
+          IsValidAxisAlignedBox(this->cachedLocalBounds))
+      {
+        const math::Pose3d relPose = _rootPose.Inverse() * this->WorldPose();
+        _box.Merge(transformAxisAlignedBox(this->cachedLocalBounds, relPose));
+        return;
+      }
+      if (!_local && this->hasCachedWorldBounds &&
+          IsValidAxisAlignedBox(this->cachedWorldBounds))
+      {
+        _box.Merge(this->cachedWorldBounds);
+        return;
+      }
+    }
+
+    bool mergedFromMirroredChildren = false;
+    if (this->children)
+    {
+      for (unsigned int i = 0; i < this->children->Size(); ++i)
+      {
+        auto childVis = std::dynamic_pointer_cast<RemoteVisual>(
+            this->children->GetByIndex(i));
+        // Ignore non-mirrored GUI overlay children (e.g. selection WireBox)
+        // when computing a mirrored world entity's bounding box.
+        if (childVis && childVis->IsMirrored())
+        {
+          math::AxisAlignedBox childAcc;
+          childVis->BoundsHelper(childAcc, _local, _rootPose, /*_isRoot=*/false);
+          if (IsValidAxisAlignedBox(childAcc))
+          {
+            _box.Merge(childAcc);
+            mergedFromMirroredChildren = true;
+          }
+        }
+      }
+    }
+
+    if (!mergedFromMirroredChildren && !_isRoot)
+    {
+      if (_local && this->hasCachedWorldBounds &&
+          IsValidAxisAlignedBox(this->cachedWorldBounds))
+      {
+        _box.Merge(transformAxisAlignedBox(
+            this->cachedWorldBounds, _rootPose.Inverse()));
+      }
+      else if (!_local && this->hasCachedLocalBounds &&
+               IsValidAxisAlignedBox(this->cachedLocalBounds))
+      {
+        _box.Merge(transformAxisAlignedBox(
+            this->cachedLocalBounds, this->WorldPose()));
+      }
+    }
+    return;
+  }
+
+  // Non-mirrored local shadow-graph visual
+  if (!_isRoot && this->visibilityFlags == GZ_VISIBILITY_GUI)
+    return;
+
   const math::Vector3d scale = this->WorldScale();
   if (this->geometries)
   {
+    const math::Pose3d transform =
+        _local ? (_rootPose.Inverse() * this->WorldPose()) : this->WorldPose();
     for (unsigned int i = 0; i < this->geometries->Size(); ++i)
     {
       auto geom = std::dynamic_pointer_cast<RemoteGeometry>(
@@ -187,26 +309,10 @@ void RemoteVisual::BoundsHelper(
       if (!geom)
         continue;
       const auto lb = geom->LocalBoundingBox();
-      const math::Vector3d mn = lb.Min() * scale;
-      const math::Vector3d mx = lb.Max() * scale;
-      if (_local)
-      {
-        _box.Merge(math::AxisAlignedBox(mn, mx));
-      }
-      else
-      {
-        const math::Vector3d corners[8] = {
-            {mn.X(), mn.Y(), mn.Z()}, {mx.X(), mn.Y(), mn.Z()},
-            {mn.X(), mx.Y(), mn.Z()}, {mx.X(), mx.Y(), mn.Z()},
-            {mn.X(), mn.Y(), mx.Z()}, {mx.X(), mn.Y(), mx.Z()},
-            {mn.X(), mx.Y(), mx.Z()}, {mx.X(), mx.Y(), mx.Z()},
-        };
-        for (const auto &c : corners)
-        {
-          const math::Vector3d p = _pose.CoordPositionAdd(c);
-          _box.Merge(math::AxisAlignedBox(p, p));
-        }
-      }
+      if (!IsValidAxisAlignedBox(lb))
+        continue;
+      const math::AxisAlignedBox scaled(lb.Min() * scale, lb.Max() * scale);
+      _box.Merge(transformAxisAlignedBox(scaled, transform));
     }
   }
   if (this->children)
@@ -217,8 +323,7 @@ void RemoteVisual::BoundsHelper(
           this->children->GetByIndex(i));
       if (childVis)
       {
-        childVis->BoundsHelper(
-            _box, _local, _local ? childVis->LocalPose() : childVis->WorldPose());
+        childVis->BoundsHelper(_box, _local, _rootPose, /*_isRoot=*/false);
       }
     }
   }
@@ -235,24 +340,28 @@ remote::NodeUpsert RemoteVisual::ToNodeUpsert() const
 {
   remote::NodeUpsert out;
   out.node_id = static_cast<uint64_t>(this->id);
-  if (auto p = this->parent.lock())
-    out.parent_id = static_cast<uint64_t>(p->Id());
+
+  const uint64_t rootId = (this->scene && this->scene->RootVisual())
+      ? static_cast<uint64_t>(this->scene->RootVisual()->Id()) : 0ull;
+  math::Pose3d wirePose;
+  math::Vector3d wireScale;
+  this->ComputeWireTransform(rootId, out.parent_id, wirePose, wireScale);
+
   out.entity_id = this->remoteEntityId;
   out.name = this->name;
   out.is_visual = true;
 
-  const math::Pose3d lp = this->LocalPose();
-  out.local_pose.px = lp.Pos().X();
-  out.local_pose.py = lp.Pos().Y();
-  out.local_pose.pz = lp.Pos().Z();
-  out.local_pose.qx = lp.Rot().X();
-  out.local_pose.qy = lp.Rot().Y();
-  out.local_pose.qz = lp.Rot().Z();
-  out.local_pose.qw = lp.Rot().W();
+  out.local_pose.px = wirePose.Pos().X();
+  out.local_pose.py = wirePose.Pos().Y();
+  out.local_pose.pz = wirePose.Pos().Z();
+  out.local_pose.qx = wirePose.Rot().X();
+  out.local_pose.qy = wirePose.Rot().Y();
+  out.local_pose.qz = wirePose.Rot().Z();
+  out.local_pose.qw = wirePose.Rot().W();
 
-  out.local_scale.x = this->localScale.X();
-  out.local_scale.y = this->localScale.Y();
-  out.local_scale.z = this->localScale.Z();
+  out.local_scale.x = wireScale.X();
+  out.local_scale.y = wireScale.Y();
+  out.local_scale.z = wireScale.Z();
 
   if (this->material)
   {

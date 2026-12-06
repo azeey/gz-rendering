@@ -209,6 +209,12 @@ TEST(RemoteProtocolTest, SensorBatchRayPickAndBoundsRejection)
   res.results.push_back(ritem);
 
   const auto rbytes = Encode(res);
+  EXPECT_EQ(EncodedSize(res), rbytes.size());
+  std::vector<uint8_t> directBuf(EncodedSize(res), 0u);
+  EXPECT_EQ(0u, EncodeInto(res, directBuf.data(), directBuf.size() - 1));
+  EXPECT_EQ(directBuf.size(), EncodeInto(res, directBuf.data(), directBuf.size()));
+  EXPECT_EQ(rbytes, directBuf);
+
   SensorBatchResult resOut;
   ASSERT_TRUE(Decode(rbytes.data(), rbytes.size(), resOut));
   ASSERT_EQ(1u, resOut.results.size());
@@ -220,6 +226,58 @@ TEST(RemoteProtocolTest, SensorBatchRayPickAndBoundsRejection)
   SensorBatchResult badOut;
   EXPECT_FALSE(Decode(rbytes.data(), rbytes.size() / 2, badOut));
   EXPECT_FALSE(Decode(rbytes.data(), 4, badOut));
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteProtocolTest, SceneMetaLocalAabbRoundTrip)
+{
+  SceneMetaReply rep;
+  rep.world_epoch = 4;
+  rep.latest_seq = 99;
+  rep.authoritative_present = 1;
+
+  SceneMetaEntry m;
+  m.entity_id = 10;
+  m.visual_id = 100;
+  m.parent_id = 0;
+  m.name = "box_model";
+  m.world_pose.px = 3.0;
+  m.world_pose.py = -2.0;
+  m.world_pose.pz = 0.5;
+  m.aabb_min = {2.5, -2.5, 0.0};
+  m.aabb_max = {3.5, -1.5, 1.0};
+  m.is_visual = true;
+  m.is_light = false;
+  m.has_local_aabb = true;
+  m.local_aabb_min = {-0.5, -0.5, -0.5};
+  m.local_aabb_max = {0.5, 0.5, 0.5};
+  rep.entries.push_back(m);
+
+  SceneMetaEntry link;
+  link.entity_id = 11;
+  link.visual_id = 101;
+  link.parent_id = 100;
+  link.name = "box_link";
+  link.has_local_aabb = false;
+  rep.entries.push_back(link);
+
+  const auto bytes = Encode(rep);
+  SceneMetaReply out;
+  ASSERT_TRUE(Decode(bytes.data(), bytes.size(), out));
+  EXPECT_EQ(4u, out.world_epoch);
+  EXPECT_EQ(99u, out.latest_seq);
+  ASSERT_EQ(2u, out.entries.size());
+  EXPECT_EQ(10u, out.entries[0].entity_id);
+  EXPECT_EQ(0u, out.entries[0].parent_id);
+  EXPECT_TRUE(out.entries[0].has_local_aabb);
+  EXPECT_DOUBLE_EQ(-0.5, out.entries[0].local_aabb_min.x);
+  EXPECT_DOUBLE_EQ(0.5, out.entries[0].local_aabb_max.z);
+  EXPECT_EQ(100u, out.entries[1].parent_id);
+  EXPECT_FALSE(out.entries[1].has_local_aabb);
+
+  // Truncated SceneMetaReply must fail cleanly
+  SceneMetaReply bad;
+  EXPECT_FALSE(Decode(bytes.data(), bytes.size() - 1, bad));
 }
 
 /////////////////////////////////////////////////

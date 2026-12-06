@@ -61,6 +61,10 @@ namespace gz
         math::AxisAlignedBox aabb;
         bool is_visual = true;
         bool is_light = false;
+        bool has_local_aabb = false;
+        math::Vector3d local_aabb_min;
+        math::Vector3d local_aabb_max;
+        math::AxisAlignedBox local_aabb;
       };
 
       /// \brief Live viewport and scene statistics polled with zero Zenoh RPCs.

@@ -24,6 +24,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "gz/rendering/config.hh"
@@ -757,6 +758,9 @@ namespace gz
         Vec3d aabb_max{0.0, 0.0, 0.0};
         bool is_visual = true;
         bool is_light = false;
+        bool has_local_aabb = false;
+        Vec3d local_aabb_min{0.0, 0.0, 0.0};
+        Vec3d local_aabb_max{0.0, 0.0, 0.0};
       };
 
       struct SceneMetaRequest
@@ -1203,7 +1207,9 @@ namespace gz
             this->ok_ = false;
             return false;
           }
-          _b.assign(this->data_ + this->pos_, this->data_ + this->pos_ + n);
+          _b.resize(n);
+          if (n > 0)
+            std::memcpy(_b.data(), this->data_ + this->pos_, n);
           this->pos_ += n;
           return true;
         }
@@ -2039,7 +2045,7 @@ namespace gz
 
       inline std::vector<uint8_t> Encode(const SceneMetaReply &_m)
       {
-        ByteWriter w(256 + _m.entries.size() * 128);
+        ByteWriter w(256 + _m.entries.size() * 192);
         w.BeginMsg(MsgType::SceneMetaReply);
         w.WriteU64(_m.world_epoch);
         w.WriteU64(_m.latest_seq);
@@ -2056,6 +2062,9 @@ namespace gz
           w.WriteVec3d(e.aabb_max);
           w.WriteBool(e.is_visual);
           w.WriteBool(e.is_light);
+          w.WriteBool(e.has_local_aabb);
+          w.WriteVec3d(e.local_aabb_min);
+          w.WriteVec3d(e.local_aabb_max);
         }
         return w.FinishMsg();
       }
@@ -2084,7 +2093,8 @@ namespace gz
               !r.ReadU64(e.parent_id) || !r.ReadString(e.name) ||
               !r.ReadPose3d(e.world_pose) || !r.ReadVec3d(e.aabb_min) ||
               !r.ReadVec3d(e.aabb_max) || !r.ReadBool(e.is_visual) ||
-              !r.ReadBool(e.is_light))
+              !r.ReadBool(e.is_light) || !r.ReadBool(e.has_local_aabb) ||
+              !r.ReadVec3d(e.local_aabb_min) || !r.ReadVec3d(e.local_aabb_max))
           {
             return false;
           }
@@ -2209,41 +2219,124 @@ namespace gz
         return r.Ok();
       }
 
+      /// \brief Compute exact wire-encoded byte size of SensorBatchResult
+      /// (including the 16-byte MsgHeader), enabling zero-copy direct-to-SHM
+      /// serialization via EncodeInto().
+      inline size_t EncodedSize(const SensorBatchResult &_m)
+      {
+        // Header (16) + world_epoch (8) + batch_seq (8) + sim_time (8) +
+        // count (4) = 44 bytes
+        size_t total = kMsgHeaderBytes + 8u + 8u + 8u + 4u;
+        for (const auto &res : _m.results)
+        {
+          // sensor_id (8) + kind (1) + width (4) + height (4) +
+          // output_mask (4) + pixel_format (4) + render_ms (4) +
+          // 6 length prefixes (6 * 4 = 24) = 53 bytes + vector payloads
+          total += 53u +
+                   res.rgb_data.size() +
+                   res.depth_data.size() * sizeof(float) +
+                   res.intensity_data.size() * sizeof(float) +
+                   res.return_index_data.size() +
+                   res.semantic_id_data.size() * sizeof(uint32_t) +
+                   res.thermal_data.size() * sizeof(uint16_t);
+        }
+        return total;
+      }
+
+      /// \brief Serialize SensorBatchResult directly into a pre-allocated
+      /// buffer (such as a Zenoh z_shm_mut buffer) with zero intermediate
+      /// heap allocations or copies. Returns total bytes written, or 0 if
+      /// _dst is null or _capacity < EncodedSize(_m).
+      inline size_t EncodeInto(
+          const SensorBatchResult &_m, uint8_t *_dst, size_t _capacity)
+      {
+        const size_t total = EncodedSize(_m);
+        if (!_dst || _capacity < total || total < kMsgHeaderBytes)
+          return 0u;
+
+        uint8_t *p = _dst;
+        auto putU8 = [&p](uint8_t _v) { *p++ = _v; };
+        auto putU16 = [&p](uint16_t _v)
+        {
+          p[0] = static_cast<uint8_t>(_v & 0xFFu);
+          p[1] = static_cast<uint8_t>((_v >> 8) & 0xFFu);
+          p += 2;
+        };
+        auto putU32 = [&p](uint32_t _v)
+        {
+          p[0] = static_cast<uint8_t>(_v & 0xFFu);
+          p[1] = static_cast<uint8_t>((_v >> 8) & 0xFFu);
+          p[2] = static_cast<uint8_t>((_v >> 16) & 0xFFu);
+          p[3] = static_cast<uint8_t>((_v >> 24) & 0xFFu);
+          p += 4;
+        };
+        auto putU64 = [&p](uint64_t _v)
+        {
+          for (int i = 0; i < 8; ++i)
+            p[i] = static_cast<uint8_t>((_v >> (i * 8)) & 0xFFu);
+          p += 8;
+        };
+        auto putF32 = [&putU32](float _v)
+        {
+          uint32_t u = 0;
+          std::memcpy(&u, &_v, sizeof(u));
+          putU32(u);
+        };
+        auto putF64 = [&putU64](double _v)
+        {
+          uint64_t u = 0;
+          std::memcpy(&u, &_v, sizeof(u));
+          putU64(u);
+        };
+        auto putPodVec = [&p, &putU32](const auto &_vec)
+        {
+          putU32(static_cast<uint32_t>(_vec.size()));
+          const size_t bytes =
+              _vec.size() * sizeof(typename std::decay_t<decltype(_vec)>::value_type);
+          if (bytes > 0)
+          {
+            std::memcpy(p, _vec.data(), bytes);
+            p += bytes;
+          }
+        };
+
+        // Envelope header
+        putU32(kProtocolMagic);
+        putU16(kProtocolVersion);
+        putU16(static_cast<uint16_t>(MsgType::SensorBatchResult));
+        putU32(0u);
+        putU32(static_cast<uint32_t>(total - kMsgHeaderBytes));
+
+        // Body
+        putU64(_m.world_epoch);
+        putU64(_m.batch_seq);
+        putF64(_m.sim_time);
+        putU32(static_cast<uint32_t>(_m.results.size()));
+        for (const auto &res : _m.results)
+        {
+          putU64(res.sensor_id);
+          putU8(static_cast<uint8_t>(res.kind));
+          putU32(res.width);
+          putU32(res.height);
+          putU32(res.output_mask);
+          putU32(res.pixel_format);
+          putF32(res.render_ms);
+          putPodVec(res.rgb_data);
+          putPodVec(res.depth_data);
+          putPodVec(res.intensity_data);
+          putPodVec(res.return_index_data);
+          putPodVec(res.semantic_id_data);
+          putPodVec(res.thermal_data);
+        }
+        return static_cast<size_t>(p - _dst);
+      }
+
       inline std::vector<uint8_t> Encode(const SensorBatchResult &_m)
       {
-        size_t est = 64;
-        for (const auto &res : _m.results)
-        {
-          est += 64 + res.rgb_data.size() +
-                 res.depth_data.size() * sizeof(float) +
-                 res.intensity_data.size() * sizeof(float) +
-                 res.return_index_data.size() +
-                 res.semantic_id_data.size() * sizeof(uint32_t) +
-                 res.thermal_data.size() * sizeof(uint16_t);
-        }
-        ByteWriter w(est);
-        w.BeginMsg(MsgType::SensorBatchResult);
-        w.WriteU64(_m.world_epoch);
-        w.WriteU64(_m.batch_seq);
-        w.WriteF64(_m.sim_time);
-        w.WriteU32(static_cast<uint32_t>(_m.results.size()));
-        for (const auto &res : _m.results)
-        {
-          w.WriteU64(res.sensor_id);
-          w.WriteU8(static_cast<uint8_t>(res.kind));
-          w.WriteU32(res.width);
-          w.WriteU32(res.height);
-          w.WriteU32(res.output_mask);
-          w.WriteU32(res.pixel_format);
-          w.WriteF32(res.render_ms);
-          w.WriteBytes(res.rgb_data);
-          w.WritePodVec(res.depth_data);
-          w.WritePodVec(res.intensity_data);
-          w.WriteBytes(res.return_index_data);
-          w.WritePodVec(res.semantic_id_data);
-          w.WritePodVec(res.thermal_data);
-        }
-        return w.FinishMsg();
+        const size_t total = EncodedSize(_m);
+        std::vector<uint8_t> out(total);
+        EncodeInto(_m, out.data(), out.size());
+        return out;
       }
 
       inline bool Decode(
