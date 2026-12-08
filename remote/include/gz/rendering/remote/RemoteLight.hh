@@ -67,6 +67,9 @@ namespace gz
 
       public: virtual void Destroy() override;
 
+      // Documentation inherited
+      public: virtual bool IsWireNode() const override { return false; }
+
       /// \brief Override wire light kind (e.g. RectArea, DiskArea, SphereArea)
       /// for photorealistic backends supporting area lights.
       public: void SetLightKind(remote::LightKind _kind);

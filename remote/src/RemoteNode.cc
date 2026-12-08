@@ -14,6 +14,8 @@
  * limitations under the License.
  *
  */
+#include <cmath>
+
 #include "gz/rendering/remote/RemoteNode.hh"
 #include "gz/rendering/remote/RemoteScene.hh"
 
@@ -87,7 +89,17 @@ bool RemoteNode::InheritScale() const
 //////////////////////////////////////////////////
 void RemoteNode::SetInheritScale(bool _inherit)
 {
+  if (this->inheritScale == _inherit)
+    return;
   this->inheritScale = _inherit;
+  if (!this->mirrored)
+    this->MarkNodeDirtyTransform(/*_reparent=*/true);
+}
+
+//////////////////////////////////////////////////
+void RemoteNode::SetGuiOnly(bool _guiOnly)
+{
+  this->guiOnly = _guiOnly;
 }
 
 //////////////////////////////////////////////////
@@ -105,11 +117,25 @@ void RemoteNode::SetUserData(const std::string &_key, Variant _value)
     if (!this->mirrored)
       this->MarkNodeDirtyCreate();
   }
+  else if (_key == "gui-only")
+  {
+    bool flag = false;
+    if (const auto *b = std::get_if<bool>(&_value))
+      flag = *b;
+    else if (const auto *i = std::get_if<int>(&_value))
+      flag = (*i != 0);
+    this->SetGuiOnly(flag);
+  }
 }
 
 //////////////////////////////////////////////////
 void RemoteNode::SetMirroredLocalPose(const math::Pose3d &_pose)
 {
+  if (!this->initialLocalPoseSet)
+  {
+    this->initialLocalPose = _pose;
+    this->initialLocalPoseSet = true;
+  }
   const bool changed =
       !this->localPose.Pos().Equal(_pose.Pos(), 1e-6) ||
       !this->localPose.Rot().Equal(_pose.Rot(), 1e-6);
@@ -129,11 +155,60 @@ void RemoteNode::MarkNonMirroredDescendantsDirty()
         this->children->GetByIndex(i));
     if (!child)
       continue;
-    if (child->IsMirrored())
+    if (child->IsMirrored() || !child->IsWireNode())
       child->MarkNonMirroredDescendantsDirty();
     else
       child->MarkNodeDirtyTransform(false);
   }
+}
+
+//////////////////////////////////////////////////
+void RemoteNode::MarkFlattenedDescendantsDirty(
+    bool _includeNonInheritScale, bool _reparent)
+{
+  if (!this->children)
+    return;
+  const bool forceDirect = this->mirrored || !this->IsWireNode();
+  for (unsigned int i = 0; i < this->children->Size(); ++i)
+  {
+    auto child = std::dynamic_pointer_cast<RemoteNode>(
+        this->children->GetByIndex(i));
+    if (!child)
+      continue;
+    if (child->IsMirrored() || !child->IsWireNode())
+    {
+      child->MarkFlattenedDescendantsDirty(_includeNonInheritScale, _reparent);
+    }
+    else if (forceDirect)
+    {
+      child->MarkNodeDirtyTransform(_reparent);
+    }
+    else if (_includeNonInheritScale)
+    {
+      if (!child->InheritScale())
+        child->MarkNodeDirtyTransform(/*_reparent=*/true);
+      child->MarkFlattenedDescendantsDirty(/*_includeNonInheritScale=*/true,
+                                           /*_reparent=*/true);
+    }
+  }
+}
+
+//////////////////////////////////////////////////
+math::Vector3d RemoteNode::RawWorldScale() const
+{
+  math::Vector3d scale = this->localScale;
+  if (!this->inheritScale)
+    return scale;
+  auto p = this->parent.lock();
+  int guard = 0;
+  while (p && guard++ < 64)
+  {
+    scale *= p->localScale;
+    if (!p->inheritScale)
+      break;
+    p = p->parent.lock();
+  }
+  return scale;
 }
 
 //////////////////////////////////////////////////
@@ -145,7 +220,10 @@ void RemoteNode::ComputeWireTransform(
 {
   _outParentId = 0ull;
   _outPose = this->RawLocalPose();
-  _outScale = this->LocalScale();
+  // Use raw node scale (this->localScale), NOT virtual LocalScale(), so
+  // composite visuals like BaseAxisVisual (which scales its child arrows
+  // while leaving its own scene node at unit scale) never double-scale.
+  _outScale = this->localScale;
 
   auto p = this->parent.lock();
   if (!p)
@@ -158,23 +236,87 @@ void RemoteNode::ComputeWireTransform(
     return;
   }
 
-  if (p->IsMirrored())
+  auto isUnitScale = [](const math::Vector3d &_s) -> bool
   {
-    // Mirrored parents exist only in the authoritative "world" namespace, not
-    // in this client's "gui/<cid>" namespace. Flatten into namespace root
-    // (parent_id = 0) with effective world pose and scale.
-    _outParentId = 0ull;
-    const math::Pose3d parentWorld = p->WorldPose();
-    const math::Vector3d parentScale = p->WorldScale();
-    math::Pose3d scaledLocal = _outPose;
-    scaledLocal.Pos() *= parentScale;
-    _outPose = parentWorld * scaledLocal;
-    if (this->InheritScale())
-      _outScale = parentScale * _outScale;
+    return _s.Equal(math::Vector3d::One, 1e-6);
+  };
+
+  const math::Vector3d pScale = p->RawWorldScale();
+  const bool pIsValidWireParent =
+      !p->IsMirrored() && p->IsWireNode() &&
+      (this->InheritScale() || isUnitScale(pScale));
+
+  if (pIsValidWireParent)
+  {
+    _outParentId = pid;
     return;
   }
 
-  _outParentId = pid;
+  // Flatten across mirrored world/* parents, non-wire nodes (e.g. RemoteLight),
+  // or non-unit-scale ancestors when InheritScale() is false.
+  const math::Pose3d pWorld = p->WorldPose();
+  math::Pose3d rawWorldPose;
+  if (this->InheritScale())
+  {
+    math::Pose3d scaledLocal = this->RawLocalPose();
+    scaledLocal.Pos() *= pScale;
+    rawWorldPose = pWorld * scaledLocal;
+  }
+  else
+  {
+    math::Pose3d localNoOrigin = this->LocalPose();
+    localNoOrigin.Pos() *= pScale;
+    rawWorldPose = pWorld * localNoOrigin;
+    rawWorldPose.Pos() -=
+        rawWorldPose.Rot() * (this->localScale * this->Origin());
+  }
+  const math::Vector3d effWorldScale =
+      this->InheritScale() ? (pScale * this->localScale) : this->localScale;
+
+  RemoteNodePtr anc = p->parent.lock();
+  int guard = 0;
+  while (anc && static_cast<uint64_t>(anc->Id()) != _rootId && guard++ < 64)
+  {
+    if (!anc->IsMirrored() && anc->IsWireNode() &&
+        (this->InheritScale() || isUnitScale(anc->RawWorldScale())))
+    {
+      break;
+    }
+    anc = anc->parent.lock();
+  }
+
+  if (!anc || static_cast<uint64_t>(anc->Id()) == _rootId || guard >= 64)
+  {
+    _outParentId = 0ull;
+    _outPose = rawWorldPose;
+    _outScale = effWorldScale;
+    return;
+  }
+
+  _outParentId = static_cast<uint64_t>(anc->Id());
+  const math::Pose3d ancWorld = anc->WorldPose();
+  const math::Vector3d ancScale = anc->RawWorldScale();
+  math::Pose3d relPose = ancWorld.Inverse() * rawWorldPose;
+  if (!isUnitScale(ancScale))
+  {
+    auto safeDiv = [](double _a, double _b) -> double
+    {
+      return (std::abs(_b) > 1e-9) ? (_a / _b) : _a;
+    };
+    relPose.Pos().Set(
+        safeDiv(relPose.Pos().X(), ancScale.X()),
+        safeDiv(relPose.Pos().Y(), ancScale.Y()),
+        safeDiv(relPose.Pos().Z(), ancScale.Z()));
+    _outScale.Set(
+        safeDiv(effWorldScale.X(), ancScale.X()),
+        safeDiv(effWorldScale.Y(), ancScale.Y()),
+        safeDiv(effWorldScale.Z(), ancScale.Z()));
+  }
+  else
+  {
+    _outScale = effWorldScale;
+  }
+  _outPose = relPose;
 }
 
 //////////////////////////////////////////////////
@@ -184,9 +326,15 @@ void RemoteNode::SetLocalScaleImpl(const math::Vector3d &_scale)
     return;
   this->localScale = _scale;
   if (this->mirrored)
+  {
     this->MarkNonMirroredDescendantsDirty();
+  }
   else
+  {
     this->MarkNodeDirtyTransform(false);
+    this->MarkFlattenedDescendantsDirty(/*_includeNonInheritScale=*/true,
+                                        /*_reparent=*/true);
+  }
 }
 
 //////////////////////////////////////////////////
@@ -203,10 +351,19 @@ bool RemoteNode::AttachChild(NodePtr _child)
     return false;
 
   derived->SetParent(this->SharedThis());
+  if (this->guiOnly && !derived->IsMirrored())
+    derived->SetGuiOnly(true);
   if (derived->IsMirrored())
+  {
     derived->MarkNonMirroredDescendantsDirty();
+  }
   else
+  {
     derived->MarkNodeDirtyTransform(true);
+    if (!derived->IsWireNode())
+      derived->MarkFlattenedDescendantsDirty(/*_includeNonInheritScale=*/false,
+                                             /*_reparent=*/true);
+  }
   return true;
 }
 
@@ -238,9 +395,17 @@ void RemoteNode::SetRawLocalPose(const math::Pose3d &_pose)
     return;
   this->localPose = _pose;
   if (this->mirrored)
+  {
     this->MarkNonMirroredDescendantsDirty();
+  }
   else
+  {
     this->MarkNodeDirtyTransform(false);
+    const bool nonUnitScale =
+        !this->RawWorldScale().Equal(math::Vector3d::One, 1e-6);
+    if (!this->IsWireNode() || nonUnitScale)
+      this->MarkFlattenedDescendantsDirty(nonUnitScale, /*_reparent=*/false);
+  }
 }
 
 //////////////////////////////////////////////////

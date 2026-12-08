@@ -421,6 +421,11 @@ void RemoteMaterial::CopyFrom(ConstMaterialPtr _material)
   if (auto rm = std::dynamic_pointer_cast<const RemoteMaterial>(_material))
   {
     this->extProps = rm->extProps;
+    this->hasPbr = rm->hasPbr;
+  }
+  else
+  {
+    this->hasPbr = (_material->Type() == MaterialType::MT_PBS);
   }
   this->MarkDirty();
 }

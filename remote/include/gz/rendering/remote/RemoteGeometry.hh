@@ -92,7 +92,7 @@ namespace gz
 
       public: virtual void PopulateNodeUpsert(remote::NodeUpsert &_out) const;
 
-      public: void SetParent(RemoteVisualPtr _parent);
+      public: virtual void SetParent(RemoteVisualPtr _parent);
 
       protected: std::weak_ptr<RemoteVisual> parent;
       protected: RemoteMaterialPtr material;
@@ -248,6 +248,7 @@ namespace gz
       public: virtual void Destroy() override;
       public: virtual void SetMaterial(
                   MaterialPtr _material, bool _unique = true) override;
+      public: virtual void SetParent(RemoteVisualPtr _parent) override;
 
       private: void RebuildDynamic();
 
@@ -268,6 +269,7 @@ namespace gz
       public: virtual void Destroy() override;
       public: virtual void SetMaterial(
                   MaterialPtr _material, bool _unique = true) override;
+      public: virtual void SetParent(RemoteVisualPtr _parent) override;
       public: virtual void SetPoint(
                   unsigned int _index, const math::Vector3d &_value) override;
       public: virtual void AddPoint(
@@ -295,6 +297,7 @@ namespace gz
       public: virtual void Destroy() override;
       public: virtual void SetMaterial(
                   MaterialPtr _material, bool _unique = true) override;
+      public: virtual void SetParent(RemoteVisualPtr _parent) override;
 
       private: void RebuildDynamic();
 

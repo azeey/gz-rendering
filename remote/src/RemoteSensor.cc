@@ -483,7 +483,12 @@ remote::SensorUpsert RemoteSensor::ToSensorUpsert() const
   this->ComputeWireTransform(rootId, out.parent_id, wirePose, wireScale);
   out.name = this->name;
   out.local_pose = ToWirePose(wirePose);
-  out.visibility_mask = this->visibilityMask;
+  // Mask out GZ_VISIBILITY_GUI for non-viewport sensors so GUI-only debug
+  // overlays (COM, Inertia, Joint, Collision, Frame, Light, WireBox) never
+  // leak into cameras, depth/RGB-D, thermal, segmentation, or lidar sensors.
+  out.visibility_mask = this->IsRemoteViewportCamera()
+      ? this->visibilityMask
+      : (this->visibilityMask & ~GZ_VISIBILITY_GUI);
   out.properties = this->extProps;
   return out;
 }

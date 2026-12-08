@@ -14,6 +14,7 @@
  * limitations under the License.
  *
  */
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -64,6 +65,21 @@ RemoteVisualPtr RemoteVisual::SharedThis()
 GeometryStorePtr RemoteVisual::Geometries() const
 {
   return this->geometries;
+}
+
+bool RemoteVisual::AttachChild(NodePtr _child)
+{
+  if (!RemoteNode::AttachChild(_child))
+    return false;
+  if (auto childVis = std::dynamic_pointer_cast<RemoteVisual>(_child))
+  {
+    if (!childVis->IsMirrored() &&
+        (this->guiOnly || this->visibilityFlags == GZ_VISIBILITY_GUI))
+    {
+      childVis->SetGuiOnly(true);
+    }
+  }
+  return true;
 }
 
 bool RemoteVisual::AttachGeometry(GeometryPtr _geometry)
@@ -120,14 +136,37 @@ void RemoteVisual::SetMaterial(MaterialPtr _material, bool _unique)
 void RemoteVisual::SetWireframe(bool _show)
 {
   this->wireframe = _show;
-  if (!this->scene)
-    return;
-  remote::VisualFlagsUpdate f;
-  f.visual_id = this->RemoteVisualId();
-  f.entity_id = this->remoteEntityId;
-  f.mask_bits = remote::kVisualFlagWireframe;
-  f.wireframe = _show;
-  this->scene->QueueVisualFlagsUpdate(f);
+  if (this->scene)
+  {
+    remote::VisualFlagsUpdate f;
+    f.visual_id = this->RemoteVisualId();
+    f.entity_id = this->remoteEntityId;
+    f.mask_bits = remote::kVisualFlagWireframe;
+    f.wireframe = _show;
+    this->scene->QueueVisualFlagsUpdate(f);
+  }
+
+  // Cascade wireframe mode to child visuals (e.g. SceneManager's "<name>_geom"
+  // offset sub-visuals), while preserving GUI-only debug overlays (COM,
+  // Inertia, Joint, Frame, WireBox) attached under non-GUI links/visuals.
+  const bool selfGuiOnly =
+      this->guiOnly || this->visibilityFlags == GZ_VISIBILITY_GUI;
+  if (this->children)
+  {
+    for (unsigned int i = 0; i < this->children->Size(); ++i)
+    {
+      auto childVis = std::dynamic_pointer_cast<RemoteVisual>(
+          this->children->GetByIndex(i));
+      if (!childVis)
+        continue;
+      const bool childGuiOnly =
+          childVis->IsGuiOnly() ||
+          childVis->VisibilityFlags() == GZ_VISIBILITY_GUI;
+      if (!selfGuiOnly && childGuiOnly)
+        continue;
+      childVis->SetWireframe(_show);
+    }
+  }
 }
 
 bool RemoteVisual::Wireframe() const
@@ -187,6 +226,51 @@ void RemoteVisual::SetVisibilityFlags(uint32_t _flags)
   f.mask_bits = remote::kVisualFlagVisibilityMask;
   f.visibility_mask = _flags;
   this->scene->QueueVisualFlagsUpdate(f);
+}
+
+void RemoteVisual::SetGuiOnly(bool _guiOnly)
+{
+  const bool changed = (this->guiOnly != _guiOnly);
+  RemoteNode::SetGuiOnly(_guiOnly);
+  if (!_guiOnly)
+    return;
+
+  // Enforce GZ_VISIBILITY_GUI and cast_shadows=false across this visual and
+  // its subtree so GUI-only helpers never leak into sensors or cast shadows.
+  if (this->visibilityFlags != GZ_VISIBILITY_GUI)
+  {
+    this->SetVisibilityFlags(GZ_VISIBILITY_GUI);
+  }
+  else if (changed && this->scene)
+  {
+    remote::VisualFlagsUpdate f;
+    f.visual_id = this->RemoteVisualId();
+    f.entity_id = this->remoteEntityId;
+    f.mask_bits = remote::kVisualFlagVisibilityMask;
+    f.visibility_mask = GZ_VISIBILITY_GUI;
+    this->scene->QueueVisualFlagsUpdate(f);
+  }
+
+  if (this->scene)
+  {
+    remote::VisualFlagsUpdate sf;
+    sf.visual_id = this->RemoteVisualId();
+    sf.entity_id = this->remoteEntityId;
+    sf.mask_bits = remote::kVisualFlagCastShadows;
+    sf.cast_shadows = false;
+    this->scene->QueueVisualFlagsUpdate(sf);
+  }
+
+  if (this->children)
+  {
+    for (unsigned int i = 0; i < this->children->Size(); ++i)
+    {
+      auto childVis = std::dynamic_pointer_cast<RemoteVisual>(
+          this->children->GetByIndex(i));
+      if (childVis && !childVis->IsMirrored())
+        childVis->SetGuiOnly(true);
+    }
+  }
 }
 
 math::AxisAlignedBox RemoteVisual::BoundingBox() const
@@ -294,7 +378,7 @@ void RemoteVisual::BoundsHelper(
   }
 
   // Non-mirrored local shadow-graph visual
-  if (!_isRoot && this->visibilityFlags == GZ_VISIBILITY_GUI)
+  if (!_isRoot && (this->visibilityFlags == GZ_VISIBILITY_GUI || this->guiOnly))
     return;
 
   const math::Vector3d scale = this->WorldScale();
@@ -363,50 +447,71 @@ remote::NodeUpsert RemoteVisual::ToNodeUpsert() const
   out.local_scale.y = wireScale.Y();
   out.local_scale.z = wireScale.Z();
 
-  if (this->material)
+  // Resolve effective material from visual OR first attached geometry
+  // (SceneManager::CreateVisual / CreateCollision attach material to geom).
+  MaterialPtr effMat = this->material;
+  RemoteGeometryPtr primaryGeom;
+  if (this->geometries && this->geometries->Size() > 0u)
   {
-    out.material_id = static_cast<uint64_t>(this->material->Id());
-    out.cast_shadows = this->material->CastShadows();
-    out.depth_check_enabled = this->material->DepthCheckEnabled();
-    out.transparency = static_cast<float>(this->material->Transparency());
+    primaryGeom = std::dynamic_pointer_cast<RemoteGeometry>(
+        this->geometries->GetByIndex(0u));
+    if (!effMat && primaryGeom)
+      effMat = primaryGeom->Material();
+  }
+  if (effMat)
+  {
+    out.material_id = static_cast<uint64_t>(effMat->Id());
+    out.cast_shadows = effMat->CastShadows();
+    out.depth_check_enabled = effMat->DepthCheckEnabled();
+    out.transparency = static_cast<float>(effMat->Transparency());
   }
 
-  out.visibility_flags = this->visibilityFlags;
+  const bool effectiveGuiOnly =
+      this->guiOnly || this->visibilityFlags == GZ_VISIBILITY_GUI;
+  out.visibility_flags =
+      effectiveGuiOnly ? GZ_VISIBILITY_GUI : this->visibilityFlags;
   out.visible = this->visible;
   out.wireframe = this->wireframe;
 
   if (this->HasUserData("label"))
   {
     const Variant v = this->UserData("label");
-    if (const auto *p = std::get_if<int>(&v))
-      out.label = static_cast<uint32_t>(*p);
-    else if (const auto *p = std::get_if<unsigned int>(&v))
-      out.label = static_cast<uint32_t>(*p);
+    if (const auto *pInt = std::get_if<int>(&v))
+      out.label = static_cast<uint32_t>(*pInt);
+    else if (const auto *pUint = std::get_if<unsigned int>(&v))
+      out.label = static_cast<uint32_t>(*pUint);
   }
 
   if (this->HasUserData("temperature"))
   {
     const Variant v = this->UserData("temperature");
-    if (const auto *p = std::get_if<float>(&v))
+    if (const auto *pFloat = std::get_if<float>(&v))
     {
       out.has_temperature = true;
-      out.temperature = *p;
+      out.temperature = *pFloat;
     }
-    else if (const auto *p = std::get_if<double>(&v))
+    else if (const auto *pDouble = std::get_if<double>(&v))
     {
       out.has_temperature = true;
-      out.temperature = static_cast<float>(*p);
+      out.temperature = static_cast<float>(*pDouble);
     }
   }
 
-  if (this->geometries && this->geometries->Size() > 0u)
-  {
-    auto geom = std::dynamic_pointer_cast<RemoteGeometry>(
-        this->geometries->GetByIndex(0u));
-    if (geom)
-      geom->PopulateNodeUpsert(out);
-  }
+  if (primaryGeom)
+    primaryGeom->PopulateNodeUpsert(out);
+
+  if (effectiveGuiOnly)
+    out.cast_shadows = false;
   return out;
+}
+
+//////////////////////////////////////////////////
+// RemoteJointVisual
+//////////////////////////////////////////////////
+void RemoteJointVisual::Init()
+{
+  BaseJointVisual<RemoteVisual>::Init();
+  this->SetGuiOnly(true);
 }
 
 //////////////////////////////////////////////////
@@ -415,50 +520,153 @@ remote::NodeUpsert RemoteVisual::ToNodeUpsert() const
 void RemoteCOMVisual::Init()
 {
   BaseCOMVisual<RemoteVisual>::Init();
-  if (!this->scene)
-    return;
-  this->sphereVis = std::dynamic_pointer_cast<RemoteVisual>(
-      this->scene->CreateVisual());
+  this->SetGuiOnly(true);
+}
+
+void RemoteCOMVisual::Destroy()
+{
   if (this->sphereVis)
   {
-    auto sphere = this->scene->CreateSphere();
-    this->sphereVis->AddGeometry(sphere);
-    auto mat = this->scene->Material("Default/TransGreen");
-    if (mat)
-      this->sphereVis->SetMaterial(mat, false);
-    this->AddChild(this->sphereVis);
+    this->sphereVis->Destroy();
+    this->sphereVis.reset();
   }
-  this->crossLines = std::make_shared<RemoteDynamicGeometry>(
-      this->scene, this->scene->NextDynamicGeomId());
-  this->scene->RegisterDynamicGeometry(this->crossLines);
-  this->crossLines->SetParentVisualId(static_cast<uint64_t>(this->id));
+  if (this->crossLines)
+  {
+    this->crossLines->Destroy();
+    this->crossLines.reset();
+  }
+  if (this->ownsComMaterial && this->comMaterial && this->scene)
+  {
+    this->scene->DestroyMaterial(this->comMaterial);
+  }
+  this->comMaterial.reset();
+  this->ownsComMaterial = false;
+  BaseCOMVisual<RemoteVisual>::Destroy();
+}
+
+void RemoteCOMVisual::SetMaterial(MaterialPtr _material, bool _unique)
+{
+  if (!_material)
+    return;
+  MaterialPtr mat = _unique ? _material->Clone() : _material;
+  auto derived = std::dynamic_pointer_cast<RemoteMaterial>(mat);
+  if (!derived)
+    return;
+  if (this->ownsComMaterial && this->comMaterial && this->scene &&
+      this->comMaterial != derived)
+  {
+    this->scene->DestroyMaterial(this->comMaterial);
+  }
+  this->comMaterial = derived;
+  this->ownsComMaterial = _unique;
+  if (this->crossLines)
+    this->crossLines->SetMaterial(this->comMaterial, false);
+}
+
+MaterialPtr RemoteCOMVisual::Material() const
+{
+  return this->comMaterial;
+}
+
+void RemoteCOMVisual::CreateVisual()
+{
+  if (!this->scene)
+    return;
+
+  if (!this->crossLines)
+  {
+    this->crossLines = std::make_shared<RemoteDynamicGeometry>(
+        this->scene, this->scene->NextDynamicGeomId());
+    this->scene->RegisterDynamicGeometry(this->crossLines);
+    this->crossLines->SetParentVisualId(static_cast<uint64_t>(this->id));
+  }
+
+  if (!this->sphereVis)
+  {
+    this->sphereVis = std::dynamic_pointer_cast<RemoteVisual>(
+        this->scene->CreateVisual());
+    if (this->sphereVis)
+    {
+      auto sphere = this->scene->CreateSphere();
+      this->sphereVis->AddGeometry(sphere);
+      if (auto mat = this->scene->Material("Default/CoM"))
+        this->sphereVis->SetMaterial(mat, false);
+      this->sphereVis->SetInheritScale(false);
+      this->sphereVis->SetVisible(this->visible);
+      this->AddChild(this->sphereVis);
+    }
+  }
+
+  const double r = this->SphereRadius();
+  if (this->sphereVis)
+  {
+    this->sphereVis->SetLocalScale(math::Vector3d(r * 2.0, r * 2.0, r * 2.0));
+    this->sphereVis->SetLocalPosition(this->inertiaPose.Pos());
+    this->sphereVis->SetLocalRotation(this->inertiaPose.Rot());
+  }
+
+  if (!this->comMaterial)
+  {
+    if (auto baseMat = this->scene->Material("Default/TransGreen"))
+      this->SetMaterial(baseMat, true);
+  }
+  else if (this->crossLines)
+  {
+    this->crossLines->SetMaterial(this->comMaterial, false);
+  }
+
+  // Span parent link's LocalBoundingBox (matching Ogre2COMVisual), with a
+  // visible fallback extent if parent bounds are empty/degenerate.
+  VisualPtr parentVis = std::dynamic_pointer_cast<Visual>(this->Parent());
+  if (!parentVis && !this->parentName.empty())
+    parentVis = this->scene->VisualByName(this->parentName);
+
+  math::AxisAlignedBox box;
+  if (parentVis)
+    box = parentVis->LocalBoundingBox();
+
+  const math::Vector3d pos = this->inertiaPose.Pos();
+  const double minExt = std::max(r * 2.5, 0.15);
+  double minX = pos.X() - minExt;
+  double maxX = pos.X() + minExt;
+  double minY = pos.Y() - minExt;
+  double maxY = pos.Y() + minExt;
+  double minZ = pos.Z() - minExt;
+  double maxZ = pos.Z() + minExt;
+  if (IsValidAxisAlignedBox(box))
+  {
+    minX = std::min(box.Min().X(), minX);
+    maxX = std::max(box.Max().X(), maxX);
+    minY = std::min(box.Min().Y(), minY);
+    maxY = std::max(box.Max().Y(), maxY);
+    minZ = std::min(box.Min().Z(), minZ);
+    maxZ = std::max(box.Max().Z(), maxZ);
+  }
+
+  const math::Color col = this->comMaterial
+      ? this->comMaterial->Diffuse() : math::Color::Green;
+  this->crossLines->Clear();
+  this->crossLines->SetOperationType(MarkerType::MT_LINE_LIST);
+  this->crossLines->AddPoint(math::Vector3d(pos.X(), pos.Y(), minZ), col);
+  this->crossLines->AddPoint(math::Vector3d(pos.X(), pos.Y(), maxZ), col);
+  this->crossLines->AddPoint(math::Vector3d(pos.X(), minY, pos.Z()), col);
+  this->crossLines->AddPoint(math::Vector3d(pos.X(), maxY, pos.Z()), col);
+  this->crossLines->AddPoint(math::Vector3d(minX, pos.Y(), pos.Z()), col);
+  this->crossLines->AddPoint(math::Vector3d(maxX, pos.Y(), pos.Z()), col);
+  this->crossLines->Update();
 }
 
 void RemoteCOMVisual::PreRender()
 {
   BaseCOMVisual<RemoteVisual>::PreRender();
-  if (this->dirtyCOMVisual)
+  if (this->HasParent() && this->parentName.empty())
+    this->parentName = this->Parent()->Name();
+
+  if (this->dirtyCOMVisual && !this->parentName.empty())
   {
-    const double r = this->SphereRadius();
-    if (this->sphereVis)
-    {
-      this->sphereVis->SetLocalPose(this->inertiaPose);
-      this->sphereVis->SetLocalScale(math::Vector3d(r * 2.0, r * 2.0, r * 2.0));
-    }
-    if (this->crossLines)
-    {
-      this->crossLines->Clear();
-      this->crossLines->SetOperationType(MarkerType::MT_LINE_LIST);
-      const math::Vector3d p = this->inertiaPose.Pos();
-      const double d = r * 2.0;
-      this->crossLines->AddPoint(p - math::Vector3d(d, 0, 0), math::Color::Red);
-      this->crossLines->AddPoint(p + math::Vector3d(d, 0, 0), math::Color::Red);
-      this->crossLines->AddPoint(p - math::Vector3d(0, d, 0), math::Color::Green);
-      this->crossLines->AddPoint(p + math::Vector3d(0, d, 0), math::Color::Green);
-      this->crossLines->AddPoint(p - math::Vector3d(0, 0, d), math::Color::Blue);
-      this->crossLines->AddPoint(p + math::Vector3d(0, 0, d), math::Color::Blue);
-      this->crossLines->Update();
-    }
+    if (this->HasParent())
+      this->parentName = this->Parent()->Name();
+    this->CreateVisual();
     this->dirtyCOMVisual = false;
   }
 }
@@ -474,28 +682,125 @@ VisualPtr RemoteCOMVisual::SphereVisual() const
 void RemoteInertiaVisual::Init()
 {
   BaseInertiaVisual<RemoteVisual>::Init();
-  if (!this->scene)
-    return;
-  this->boxVis = std::dynamic_pointer_cast<RemoteVisual>(
-      this->scene->CreateVisual());
+  this->SetGuiOnly(true);
+}
+
+void RemoteInertiaVisual::Destroy()
+{
   if (this->boxVis)
   {
-    auto box = this->scene->CreateBox();
-    this->boxVis->AddGeometry(box);
-    auto mat = this->scene->Material("Default/TransPurple");
-    if (mat)
-      this->boxVis->SetMaterial(mat, false);
-    this->AddChild(this->boxVis);
+    this->boxVis->Destroy();
+    this->boxVis.reset();
   }
+  if (this->crossLines)
+  {
+    this->crossLines->Destroy();
+    this->crossLines.reset();
+  }
+  if (this->ownsInertiaMaterial && this->inertiaMaterial && this->scene)
+  {
+    this->scene->DestroyMaterial(this->inertiaMaterial);
+  }
+  this->inertiaMaterial.reset();
+  this->ownsInertiaMaterial = false;
+  BaseInertiaVisual<RemoteVisual>::Destroy();
+}
+
+void RemoteInertiaVisual::SetMaterial(MaterialPtr _material, bool _unique)
+{
+  if (!_material)
+    return;
+  MaterialPtr mat = _unique ? _material->Clone() : _material;
+  auto derived = std::dynamic_pointer_cast<RemoteMaterial>(mat);
+  if (!derived)
+    return;
+  if (this->ownsInertiaMaterial && this->inertiaMaterial && this->scene &&
+      this->inertiaMaterial != derived)
+  {
+    this->scene->DestroyMaterial(this->inertiaMaterial);
+  }
+  this->inertiaMaterial = derived;
+  this->ownsInertiaMaterial = _unique;
+  if (this->crossLines)
+    this->crossLines->SetMaterial(this->inertiaMaterial, false);
+}
+
+MaterialPtr RemoteInertiaVisual::Material() const
+{
+  return this->inertiaMaterial;
 }
 
 void RemoteInertiaVisual::Load(
     const math::Pose3d &_pose, const math::Vector3d &_scale)
 {
+  if (!this->scene)
+    return;
+
+  if (!this->crossLines)
+  {
+    this->crossLines = std::make_shared<RemoteDynamicGeometry>(
+        this->scene, this->scene->NextDynamicGeomId());
+    this->scene->RegisterDynamicGeometry(this->crossLines);
+    this->crossLines->SetParentVisualId(static_cast<uint64_t>(this->id));
+  }
+
+  if (!this->boxVis)
+  {
+    this->boxVis = std::dynamic_pointer_cast<RemoteVisual>(
+        this->scene->CreateVisual());
+    if (this->boxVis)
+    {
+      auto box = this->scene->CreateBox();
+      this->boxVis->AddGeometry(box);
+      if (auto mat = this->scene->Material("Default/TransPurple"))
+        this->boxVis->SetMaterial(mat, false);
+      this->boxVis->SetInheritScale(false);
+      this->boxVis->SetVisible(this->visible);
+      this->AddChild(this->boxVis);
+    }
+  }
+
+  if (!this->inertiaMaterial)
+  {
+    if (auto baseMat = this->scene->Material("Default/TransGreen"))
+      this->SetMaterial(baseMat, true);
+  }
+  else if (this->crossLines)
+  {
+    this->crossLines->SetMaterial(this->inertiaMaterial, false);
+  }
+
+  // 6 principal-axis crosshair endpoints matching Ogre2InertiaVisual
+  math::Vector3d p1(0.0, 0.0, -2.0 * _scale.Z());
+  math::Vector3d p2(0.0, 0.0,  2.0 * _scale.Z());
+  math::Vector3d p3(0.0, -2.0 * _scale.Y(), 0.0);
+  math::Vector3d p4(0.0,  2.0 * _scale.Y(), 0.0);
+  math::Vector3d p5(-2.0 * _scale.X(), 0.0, 0.0);
+  math::Vector3d p6( 2.0 * _scale.X(), 0.0, 0.0);
+  p1 = _pose.Rot().RotateVector(p1) + _pose.Pos();
+  p2 = _pose.Rot().RotateVector(p2) + _pose.Pos();
+  p3 = _pose.Rot().RotateVector(p3) + _pose.Pos();
+  p4 = _pose.Rot().RotateVector(p4) + _pose.Pos();
+  p5 = _pose.Rot().RotateVector(p5) + _pose.Pos();
+  p6 = _pose.Rot().RotateVector(p6) + _pose.Pos();
+
+  const math::Color col = this->inertiaMaterial
+      ? this->inertiaMaterial->Diffuse() : math::Color::Green;
+  this->crossLines->Clear();
+  this->crossLines->SetOperationType(MarkerType::MT_LINE_LIST);
+  this->crossLines->AddPoint(p1, col);
+  this->crossLines->AddPoint(p2, col);
+  this->crossLines->AddPoint(p3, col);
+  this->crossLines->AddPoint(p4, col);
+  this->crossLines->AddPoint(p5, col);
+  this->crossLines->AddPoint(p6, col);
+  this->crossLines->Update();
+
   if (this->boxVis)
   {
-    this->boxVis->SetLocalPose(_pose);
     this->boxVis->SetLocalScale(_scale);
+    this->boxVis->SetLocalPosition(_pose.Pos());
+    this->boxVis->SetLocalRotation(_pose.Rot());
   }
 }
 
@@ -515,13 +820,57 @@ VisualPtr RemoteInertiaVisual::BoxVisual() const
 void RemoteLightVisual::Init()
 {
   BaseLightVisual<RemoteVisual>::Init();
+  this->SetGuiOnly(true);
   if (this->scene)
   {
     this->lines = std::make_shared<RemoteDynamicGeometry>(
         this->scene, this->scene->NextDynamicGeomId());
     this->scene->RegisterDynamicGeometry(this->lines);
     this->lines->SetParentVisualId(static_cast<uint64_t>(this->id));
+    if (auto defaultMat = this->scene->Material("Default/TransGreen"))
+      this->SetMaterial(defaultMat, false);
   }
+}
+
+void RemoteLightVisual::Destroy()
+{
+  if (this->lines)
+  {
+    this->lines->Destroy();
+    this->lines.reset();
+  }
+  if (this->ownsLightMaterial && this->lightMaterial && this->scene)
+  {
+    this->scene->DestroyMaterial(this->lightMaterial);
+  }
+  this->lightMaterial.reset();
+  this->ownsLightMaterial = false;
+  BaseLightVisual<RemoteVisual>::Destroy();
+}
+
+void RemoteLightVisual::SetMaterial(MaterialPtr _material, bool _unique)
+{
+  if (!_material)
+    return;
+  MaterialPtr mat = _unique ? _material->Clone() : _material;
+  auto derived = std::dynamic_pointer_cast<RemoteMaterial>(mat);
+  if (!derived)
+    return;
+  if (this->ownsLightMaterial && this->lightMaterial && this->scene &&
+      this->lightMaterial != derived)
+  {
+    this->scene->DestroyMaterial(this->lightMaterial);
+  }
+  this->lightMaterial = derived;
+  this->ownsLightMaterial = _unique;
+  if (this->lines)
+    this->lines->SetMaterial(this->lightMaterial, false);
+  this->dirtyLightVisual = true;
+}
+
+MaterialPtr RemoteLightVisual::Material() const
+{
+  return this->lightMaterial;
 }
 
 void RemoteLightVisual::PreRender()
@@ -529,11 +878,18 @@ void RemoteLightVisual::PreRender()
   BaseLightVisual<RemoteVisual>::PreRender();
   if (this->dirtyLightVisual && this->lines)
   {
+    if (!this->lightMaterial && this->scene)
+    {
+      if (auto defaultMat = this->scene->Material("Default/TransGreen"))
+        this->SetMaterial(defaultMat, false);
+    }
+    const math::Color col = this->lightMaterial
+        ? this->lightMaterial->Diffuse() : math::Color::Green;
     this->lines->Clear();
     this->lines->SetOperationType(MarkerType::MT_LINE_LIST);
     const auto pts = this->CreateVisualLines();
     for (const auto &pt : pts)
-      this->lines->AddPoint(pt, math::Color::Yellow);
+      this->lines->AddPoint(pt, col);
     this->lines->Update();
     this->dirtyLightVisual = false;
   }
@@ -545,6 +901,7 @@ void RemoteLightVisual::PreRender()
 void RemoteLidarVisual::Init()
 {
   BaseLidarVisual<RemoteVisual>::Init();
+  this->SetGuiOnly(true);
   if (this->scene)
   {
     this->pointsGeom = std::make_shared<RemoteDynamicGeometry>(
@@ -656,13 +1013,40 @@ void RemoteLidarVisual::Update()
 void RemoteFrustumVisual::Init()
 {
   BaseFrustumVisual<RemoteVisual>::Init();
+  this->SetGuiOnly(true);
   if (this->scene)
   {
     this->linesGeom = std::make_shared<RemoteDynamicGeometry>(
         this->scene, this->scene->NextDynamicGeomId());
     this->scene->RegisterDynamicGeometry(this->linesGeom);
     this->linesGeom->SetParentVisualId(static_cast<uint64_t>(this->id));
+    if (auto mat = this->scene->Material("Frustum/BlueRay"))
+      this->linesGeom->SetMaterial(mat, false);
   }
+  this->frustumDirty = true;
+}
+
+void RemoteFrustumVisual::SetNearClipPlane(double _near)
+{
+  BaseFrustumVisual<RemoteVisual>::SetNearClipPlane(_near);
+  this->frustumDirty = true;
+}
+
+void RemoteFrustumVisual::SetFarClipPlane(double _far)
+{
+  BaseFrustumVisual<RemoteVisual>::SetFarClipPlane(_far);
+  this->frustumDirty = true;
+}
+
+void RemoteFrustumVisual::SetHFOV(const math::Angle &_hfov)
+{
+  BaseFrustumVisual<RemoteVisual>::SetHFOV(_hfov);
+  this->frustumDirty = true;
+}
+
+void RemoteFrustumVisual::SetAspectRatio(double _aspectRatio)
+{
+  BaseFrustumVisual<RemoteVisual>::SetAspectRatio(_aspectRatio);
   this->frustumDirty = true;
 }
 
@@ -706,7 +1090,9 @@ void RemoteFrustumVisual::Update()
   const math::Vector3d fbl(f,  f * halfW, -f * halfH);
   const math::Vector3d fbr(f, -f * halfW, -f * halfH);
 
-  const math::Color c(0.1f, 0.8f, 0.2f, 1.0f);
+  const math::Color c = (this->linesGeom && this->linesGeom->Material())
+      ? this->linesGeom->Material()->Diffuse()
+      : math::Color(0.0f, 0.0f, 1.0f, 1.0f);
   auto seg = [&](const math::Vector3d &_a, const math::Vector3d &_b)
   {
     this->linesGeom->AddPoint(_a, c);

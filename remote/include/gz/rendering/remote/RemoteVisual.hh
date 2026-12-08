@@ -81,6 +81,9 @@ namespace gz
       public: virtual void SetVisibilityFlags(uint32_t _flags) override;
 
       // Documentation inherited
+      public: virtual void SetGuiOnly(bool _guiOnly) override;
+
+      // Documentation inherited
       public: virtual math::AxisAlignedBox BoundingBox() const override;
 
       // Documentation inherited
@@ -139,6 +142,7 @@ namespace gz
       public: remote::NodeUpsert ToNodeUpsert() const;
 
       protected: virtual GeometryStorePtr Geometries() const override;
+      protected: virtual bool AttachChild(NodePtr _child) override;
       protected: virtual bool AttachGeometry(GeometryPtr _geometry) override;
       protected: virtual bool DetachGeometry(GeometryPtr _geometry) override;
       protected: virtual void Init() override;
@@ -192,6 +196,7 @@ namespace gz
     {
       protected: RemoteJointVisual() = default;
       public: virtual ~RemoteJointVisual() = default;
+      protected: virtual void Init() override;
       private: friend class RemoteScene;
     };
 
@@ -202,9 +207,17 @@ namespace gz
       public: virtual ~RemoteCOMVisual() = default;
       protected: virtual void Init() override;
       protected: virtual void PreRender() override;
+      public: virtual void Destroy() override;
+      public: using BaseCOMVisual<RemoteVisual>::SetMaterial;
+      public: virtual void SetMaterial(
+                  MaterialPtr _material, bool _unique = true) override;
+      public: virtual MaterialPtr Material() const override;
       public: virtual VisualPtr SphereVisual() const override;
+      private: void CreateVisual();
       private: RemoteVisualPtr sphereVis;
       private: std::shared_ptr<RemoteDynamicGeometry> crossLines;
+      private: RemoteMaterialPtr comMaterial;
+      private: bool ownsComMaterial = false;
       private: friend class RemoteScene;
     };
 
@@ -215,11 +228,18 @@ namespace gz
       public: virtual ~RemoteInertiaVisual() = default;
       protected: virtual void Init() override;
       protected: virtual void PreRender() override;
+      public: virtual void Destroy() override;
+      public: using BaseInertiaVisual<RemoteVisual>::SetMaterial;
+      public: virtual void SetMaterial(
+                  MaterialPtr _material, bool _unique = true) override;
+      public: virtual MaterialPtr Material() const override;
       public: virtual void Load(const math::Pose3d &_pose,
                   const math::Vector3d &_scale) override;
       public: virtual VisualPtr BoxVisual() const override;
       private: RemoteVisualPtr boxVis;
       private: std::shared_ptr<RemoteDynamicGeometry> crossLines;
+      private: RemoteMaterialPtr inertiaMaterial;
+      private: bool ownsInertiaMaterial = false;
       private: friend class RemoteScene;
     };
 
@@ -230,7 +250,14 @@ namespace gz
       public: virtual ~RemoteLightVisual() = default;
       protected: virtual void Init() override;
       protected: virtual void PreRender() override;
+      public: virtual void Destroy() override;
+      public: using BaseLightVisual<RemoteVisual>::SetMaterial;
+      public: virtual void SetMaterial(
+                  MaterialPtr _material, bool _unique = true) override;
+      public: virtual MaterialPtr Material() const override;
       private: std::shared_ptr<RemoteDynamicGeometry> lines;
+      private: RemoteMaterialPtr lightMaterial;
+      private: bool ownsLightMaterial = false;
       private: friend class RemoteScene;
     };
 
@@ -265,6 +292,10 @@ namespace gz
       public: virtual void PreRender() override;
       public: virtual void Destroy() override;
       public: virtual void Update() override;
+      public: virtual void SetNearClipPlane(double _near) override;
+      public: virtual void SetFarClipPlane(double _far) override;
+      public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetAspectRatio(double _aspectRatio) override;
       private: std::shared_ptr<RemoteDynamicGeometry> linesGeom;
       private: bool frustumDirty = true;
       private: friend class RemoteScene;

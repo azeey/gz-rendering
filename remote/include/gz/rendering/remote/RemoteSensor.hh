@@ -64,6 +64,9 @@ namespace gz
       // Documentation inherited
       public: virtual void Destroy() override;
 
+      // Documentation inherited
+      public: virtual bool IsWireNode() const override { return false; }
+
       // RemoteSensorBufferInterface implementation
       public: virtual bool HasExternalBuffer(
                   remote::SensorPlane _plane) const override;

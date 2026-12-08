@@ -71,6 +71,16 @@ namespace gz
       public: bool IsMirrored() const { return this->mirrored; }
       public: void SetMirrored(bool _mirrored) { this->mirrored = _mirrored; }
 
+      /// \brief True if this node is emitted in SceneDeltaBatch::nodes (visuals),
+      /// false for lights/sensors emitted only in batch.lights / batch.sensors.
+      public: virtual bool IsWireNode() const { return true; }
+
+      /// \brief True if this node (or an ancestor) is tagged "gui-only".
+      public: bool IsGuiOnly() const { return this->guiOnly; }
+
+      /// \brief Mark this node (and optionally child visuals) as GUI-only.
+      public: virtual void SetGuiOnly(bool _guiOnly);
+
       /// \brief Remote entity ID if associated with a Gazebo entity.
       public: uint64_t RemoteEntityId() const { return this->remoteEntityId; }
       public: void SetRemoteEntityId(uint64_t _eid) { this->remoteEntityId = _eid; }
@@ -93,6 +103,16 @@ namespace gz
       /// through mirrored subtrees) transform-dirty so their flattened wire
       /// poses track this mirrored ancestor's motion.
       public: void MarkNonMirroredDescendantsDirty();
+
+      /// \brief Mark descendants whose wire parent skips over this node (e.g.
+      /// children of RemoteLight, or !InheritScale() descendants under a scaled
+      /// node) transform-dirty so their flattened wire transforms stay in sync.
+      public: void MarkFlattenedDescendantsDirty(
+                  bool _includeNonInheritScale, bool _reparent = false);
+
+      /// \brief Compute effective world scale from raw node localScale values
+      /// (avoiding BaseAxisVisual::LocalScale() double-scaling on wire).
+      public: math::Vector3d RawWorldScale() const;
 
       /// \brief Compute wire (parent_id, pose, scale) for a non-mirrored node,
       /// using RawLocalPose() (preserving SetOrigin()) and flattening to
@@ -142,6 +162,7 @@ namespace gz
       protected: math::Vector3d localScale = math::Vector3d::One;
       protected: bool inheritScale = true;
       protected: bool mirrored = false;
+      protected: bool guiOnly = false;
       protected: uint64_t remoteEntityId = 0;
       protected: uint64_t remoteVisualId = 0;
 

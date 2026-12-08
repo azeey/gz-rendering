@@ -745,6 +745,16 @@ void RemoteGrid::SetMaterial(MaterialPtr _material, bool _unique)
     this->dynGeom->SetMaterial(this->material, false);
 }
 
+void RemoteGrid::SetParent(RemoteVisualPtr _parent)
+{
+  RemoteGeometry::SetParent(_parent);
+  if (this->dynGeom)
+  {
+    this->dynGeom->SetParentVisualId(
+        _parent ? static_cast<uint64_t>(_parent->Id()) : 0ull);
+  }
+}
+
 void RemoteGrid::RebuildDynamic()
 {
   if (!this->dynGeom)
@@ -830,6 +840,16 @@ void RemoteMarker::SetMaterial(MaterialPtr _material, bool _unique)
   RemoteGeometry::SetMaterial(_material, _unique);
   if (this->dynGeom)
     this->dynGeom->SetMaterial(this->material, false);
+}
+
+void RemoteMarker::SetParent(RemoteVisualPtr _parent)
+{
+  RemoteGeometry::SetParent(_parent);
+  if (this->dynGeom)
+  {
+    this->dynGeom->SetParentVisualId(
+        _parent ? static_cast<uint64_t>(_parent->Id()) : 0ull);
+  }
 }
 
 void RemoteMarker::SetPoint(unsigned int _index, const math::Vector3d &_value)
@@ -926,6 +946,16 @@ void RemoteWireBox::SetMaterial(MaterialPtr _material, bool _unique)
   this->wireBoxDirty = true;
 }
 
+void RemoteWireBox::SetParent(RemoteVisualPtr _parent)
+{
+  RemoteGeometry::SetParent(_parent);
+  if (this->dynGeom)
+  {
+    this->dynGeom->SetParentVisualId(
+        _parent ? static_cast<uint64_t>(_parent->Id()) : 0ull);
+  }
+}
+
 void RemoteWireBox::RebuildDynamic()
 {
   if (!this->dynGeom)
@@ -993,6 +1023,11 @@ void RemoteText::PopulateNodeUpsert(remote::NodeUpsert &_out) const
   _out.geom_kind = remote::GeometryKind::Text;
   _out.text_value = this->text;
   _out.geom_params[0] = this->charHeight;
+  _out.depth_check_enabled = !this->onTop;
+  _out.cast_shadows = false;
+  _out.properties.push_back(remote::PropertyKV::Vec4(
+      "text_color",
+      this->color.R(), this->color.G(), this->color.B(), this->color.A()));
 }
 
 //////////////////////////////////////////////////
