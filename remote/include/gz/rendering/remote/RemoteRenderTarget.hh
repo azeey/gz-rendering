@@ -65,6 +65,21 @@ namespace gz
         return this->cachedPixels;
       }
 
+      /// \brief Mutable access to cached pixel bytes for in-place render passes.
+      public: std::vector<uint8_t> &MutablePixelData()
+      {
+        return this->cachedPixels;
+      }
+
+      /// \brief Width of cached pixel buffer.
+      public: unsigned int CachedWidth() const { return this->cachedWidth; }
+
+      /// \brief Height of cached pixel buffer.
+      public: unsigned int CachedHeight() const { return this->cachedHeight; }
+
+      /// \brief PixelFormat of cached pixel buffer.
+      public: PixelFormat CachedFormat() const { return this->cachedFormat; }
+
       protected: virtual void RebuildImpl() override;
 
       private: std::vector<uint8_t> cachedPixels;

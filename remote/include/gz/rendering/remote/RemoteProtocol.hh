@@ -146,6 +146,34 @@ namespace gz
         inline constexpr const char *kApertureFstop = "aperture_fstop";
         inline constexpr const char *kFocusDistance = "focus_distance";
         inline constexpr const char *kTonemapper = "tonemapper";
+
+        // Per-node sensor metadata extensions (NodeUpsert::properties)
+        inline constexpr const char *kLaserRetro = "laser_retro";
+        inline constexpr const char *kTemperatureMapUri = "temperature_map_uri";
+        inline constexpr const char *kTemperatureMin = "temperature_min";
+        inline constexpr const char *kTemperatureMax = "temperature_max";
+        inline constexpr const char *kTopLevelNodeId = "top_level_node_id";
+
+        // Per-sensor configuration extensions (SensorUpsert::properties)
+        inline constexpr const char *kAntiAliasing = "anti_aliasing";
+        inline constexpr const char *kAspectRatio = "aspect_ratio";
+        inline constexpr const char *kBackgroundColor = "background_color";
+        inline constexpr const char *kProjectionMatrix = "projection_matrix";
+        inline constexpr const char *kThermalAmbientRange = "thermal_ambient_range";
+        inline constexpr const char *kThermalHeatSourceRange = "thermal_heat_source_range";
+        inline constexpr const char *kSegBackgroundLabel = "seg_background_label";
+        inline constexpr const char *kSegBackgroundColor = "seg_background_color";
+        inline constexpr const char *kSegColoredMap = "seg_colored_map";
+        inline constexpr const char *kBboxType = "bbox_type";
+        inline constexpr const char *kLensType = "lens_type";
+        inline constexpr const char *kLensC1 = "lens_c1";
+        inline constexpr const char *kLensC2 = "lens_c2";
+        inline constexpr const char *kLensC3 = "lens_c3";
+        inline constexpr const char *kLensF = "lens_f";
+        inline constexpr const char *kLensFun = "lens_fun";
+        inline constexpr const char *kLensCutoffAngle = "lens_cutoff_angle";
+        inline constexpr const char *kLensScaleToHfov = "lens_scale_to_hfov";
+        inline constexpr const char *kLensEnvTextureSize = "lens_env_texture_size";
       }  // namespace props
 
       enum class MsgType : uint16_t
@@ -228,6 +256,8 @@ namespace gz
         kCapVideoStream  = 1ull << 7,
         kCapSegmentation = 1ull << 8,
         kCapThermal      = 1ull << 9,
+        kCapBoundingBox  = 1ull << 10,
+        kCapWideAngle    = 1ull << 11,
       };
 
       enum class AssetKind : uint8_t
@@ -313,13 +343,24 @@ namespace gz
 
       enum SensorOutputMask : uint32_t
       {
-        kSensorOutRgb         = 1u << 0,
-        kSensorOutDepth       = 1u << 1,
-        kSensorOutIntensity   = 1u << 2,
-        kSensorOutReturnIndex = 1u << 3,
-        kSensorOutSemanticId  = 1u << 4,
-        kSensorOutThermal     = 1u << 5,
-        kSensorOutRgba        = 1u << 6,
+        kSensorOutRgb           = 1u << 0,
+        kSensorOutDepth         = 1u << 1,
+        kSensorOutIntensity     = 1u << 2,
+        kSensorOutReturnIndex   = 1u << 3,
+        kSensorOutSemanticId    = 1u << 4,
+        kSensorOutThermal       = 1u << 5,
+        kSensorOutRgba          = 1u << 6,
+        kSensorOutBoundingBoxes = 1u << 7,
+      };
+
+      /// \brief Wire-level bounding box mode carried in SensorUpsert::properties
+      /// under props::kBboxType (Int64). Note: intentionally explicit rather
+      /// than casting gz::rendering::BoundingBoxType raw.
+      enum class BoundingBoxKind : uint8_t
+      {
+        Visible2D = 0,
+        Full2D    = 1,
+        Box3D     = 2,
       };
 
       /// \brief Backing memory transport for zero-copy external sensor planes.
@@ -859,6 +900,23 @@ namespace gz
         }
       };
 
+      /// \brief One detected 2D or 3D bounding box returned by
+      /// SensorKind::BoundingBoxCamera (44 bytes LE on the wire).
+      /// - For Visible2D / Full2D: center=(cx, cy, 0) and size=(w, h, 0) in
+      ///   top-left pixel coordinates [0,width) x [0,height);
+      ///   orientation=(0, 0, 0, 1).
+      /// - For Box3D: center=(x, y, z) and orientation=(qx, qy, qz, qw) in
+      ///   OpenGL/Ogre camera view coordinates (+X right, +Y up, -Z forward,
+      ///   matching BaseCamera::ViewMatrix() & Ogre2BoundingBoxCamera), with
+      ///   size=(sizeX, sizeY, sizeZ) in meters along the OBB's local axes.
+      struct BoundingBoxResult
+      {
+        uint32_t label = 0;
+        float center[3] = {0.0f, 0.0f, 0.0f};
+        float size[3] = {0.0f, 0.0f, 0.0f};
+        float orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // (qx, qy, qz, qw)
+      };
+
       struct SensorResultItem
       {
         uint64_t sensor_id = 0;
@@ -881,6 +939,9 @@ namespace gz
         ExternalBufferDescriptor intensity_buf;
         ExternalBufferDescriptor thermal_buf;
         ExternalBufferDescriptor semantic_buf;
+        // Optional bounding boxes: serialized immediately after semantic_buf
+        // ONLY when (output_mask & kSensorOutBoundingBoxes) != 0.
+        std::vector<BoundingBoxResult> bounding_boxes;
       };
 
       struct SensorBatchResult
@@ -2306,6 +2367,11 @@ namespace gz
                    EncodedSize(res.intensity_buf) +
                    EncodedSize(res.thermal_buf) +
                    EncodedSize(res.semantic_buf);
+          if ((res.output_mask & kSensorOutBoundingBoxes) != 0u)
+          {
+            // count(4) + count * (label(4)+center(12)+size(12)+orient(16)=44)
+            total += 4u + res.bounding_boxes.size() * 44u;
+          }
         }
         return total;
       }
@@ -2427,6 +2493,24 @@ namespace gz
           putExtBuf(res.intensity_buf);
           putExtBuf(res.thermal_buf);
           putExtBuf(res.semantic_buf);
+          if ((res.output_mask & kSensorOutBoundingBoxes) != 0u)
+          {
+            putU32(static_cast<uint32_t>(res.bounding_boxes.size()));
+            for (const auto &bb : res.bounding_boxes)
+            {
+              putU32(bb.label);
+              putF32(bb.center[0]);
+              putF32(bb.center[1]);
+              putF32(bb.center[2]);
+              putF32(bb.size[0]);
+              putF32(bb.size[1]);
+              putF32(bb.size[2]);
+              putF32(bb.orientation[0]);
+              putF32(bb.orientation[1]);
+              putF32(bb.orientation[2]);
+              putF32(bb.orientation[3]);
+            }
+          }
         }
         return static_cast<size_t>(p - _dst);
       }
@@ -2517,6 +2601,30 @@ namespace gz
             return false;
           }
           res.kind = static_cast<SensorKind>(k);
+          res.bounding_boxes.clear();
+          if ((res.output_mask & kSensorOutBoundingBoxes) != 0u)
+          {
+            uint32_t bbCount = 0;
+            if (!r.ReadU32(bbCount) || bbCount > 65536u)
+              return false;
+            res.bounding_boxes.resize(bbCount);
+            for (uint32_t b = 0; b < bbCount; ++b)
+            {
+              auto &bb = res.bounding_boxes[b];
+              if (!r.ReadU32(bb.label) ||
+                  !r.ReadF32(bb.center[0]) || !r.ReadF32(bb.center[1]) ||
+                  !r.ReadF32(bb.center[2]) ||
+                  !r.ReadF32(bb.size[0]) || !r.ReadF32(bb.size[1]) ||
+                  !r.ReadF32(bb.size[2]) ||
+                  !r.ReadF32(bb.orientation[0]) ||
+                  !r.ReadF32(bb.orientation[1]) ||
+                  !r.ReadF32(bb.orientation[2]) ||
+                  !r.ReadF32(bb.orientation[3]))
+              {
+                return false;
+              }
+            }
+          }
         }
         return r.Ok();
       }

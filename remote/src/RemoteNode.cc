@@ -112,7 +112,9 @@ void RemoteNode::SetUserData(const std::string &_key, Variant _value)
     if (!this->mirrored)
       this->MarkNodeDirtyCreate();
   }
-  else if (_key == "label" || _key == "temperature")
+  else if (_key == "label" || _key == "temperature" ||
+           _key == "minTemp" || _key == "maxTemp" ||
+           _key == "laser_retro")
   {
     if (!this->mirrored)
       this->MarkNodeDirtyCreate();

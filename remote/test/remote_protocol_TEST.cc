@@ -432,3 +432,111 @@ TEST(RemoteProtocolTest, RendererSettingsRoundTripAndWireLayout)
   EXPECT_EQ("Bevy 0.20", repOut.current.backend_name);
   EXPECT_FALSE(Decode(repBytes.data(), repBytes.size() - 1, repOut));
 }
+
+/////////////////////////////////////////////////
+TEST(RemoteProtocolTest, BoundingBoxResultRoundTripAndBackwardCompat)
+{
+  // Wire enum values frozen by Phase 2 contract
+  EXPECT_EQ(0u, static_cast<uint8_t>(BoundingBoxKind::Visible2D));
+  EXPECT_EQ(1u, static_cast<uint8_t>(BoundingBoxKind::Full2D));
+  EXPECT_EQ(2u, static_cast<uint8_t>(BoundingBoxKind::Box3D));
+  EXPECT_EQ(1u << 7, kSensorOutBoundingBoxes);
+  EXPECT_EQ(1ull << 10, kCapBoundingBox);
+  EXPECT_EQ(1ull << 11, kCapWideAngle);
+
+  // 1. Round-trip with kSensorOutBoundingBoxes set (2 boxes: 2D + 3D)
+  SensorBatchResult res;
+  res.world_epoch = 5;
+  res.batch_seq = 123;
+  res.sim_time = 4.25;
+
+  SensorResultItem item;
+  item.sensor_id = 88;
+  item.kind = SensorKind::BoundingBoxCamera;
+  item.width = 640;
+  item.height = 480;
+  item.output_mask = kSensorOutBoundingBoxes;
+
+  BoundingBoxResult b2d;
+  b2d.label = 7;
+  b2d.center[0] = 320.5f;
+  b2d.center[1] = 240.0f;
+  b2d.center[2] = 0.0f;
+  b2d.size[0] = 100.0f;
+  b2d.size[1] = 80.0f;
+  b2d.size[2] = 0.0f;
+  b2d.orientation[0] = 0.0f;
+  b2d.orientation[1] = 0.0f;
+  b2d.orientation[2] = 0.0f;
+  b2d.orientation[3] = 1.0f;
+
+  BoundingBoxResult b3d;
+  b3d.label = 12;
+  b3d.center[0] = 0.5f;
+  b3d.center[1] = -0.25f;
+  b3d.center[2] = -3.5f;
+  b3d.size[0] = 1.2f;
+  b3d.size[1] = 0.8f;
+  b3d.size[2] = 2.0f;
+  b3d.orientation[0] = 0.0f;
+  b3d.orientation[1] = 0.70710678f;
+  b3d.orientation[2] = 0.0f;
+  b3d.orientation[3] = 0.70710678f;
+
+  item.bounding_boxes = {b2d, b3d};
+  res.results.push_back(item);
+
+  const auto bytes = Encode(res);
+  EXPECT_EQ(EncodedSize(res), bytes.size());
+  std::vector<uint8_t> direct(EncodedSize(res), 0u);
+  EXPECT_EQ(direct.size(), EncodeInto(res, direct.data(), direct.size()));
+  EXPECT_EQ(bytes, direct);
+
+  SensorBatchResult out;
+  ASSERT_TRUE(Decode(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(1u, out.results.size());
+  EXPECT_EQ(kSensorOutBoundingBoxes, out.results[0].output_mask);
+  ASSERT_EQ(2u, out.results[0].bounding_boxes.size());
+  EXPECT_EQ(7u, out.results[0].bounding_boxes[0].label);
+  EXPECT_FLOAT_EQ(320.5f, out.results[0].bounding_boxes[0].center[0]);
+  EXPECT_FLOAT_EQ(80.0f, out.results[0].bounding_boxes[0].size[1]);
+  EXPECT_EQ(12u, out.results[0].bounding_boxes[1].label);
+  EXPECT_FLOAT_EQ(-3.5f, out.results[0].bounding_boxes[1].center[2]);
+  EXPECT_FLOAT_EQ(0.70710678f, out.results[0].bounding_boxes[1].orientation[1]);
+  EXPECT_FLOAT_EQ(0.70710678f, out.results[0].bounding_boxes[1].orientation[3]);
+
+  // Truncated bounding-box payload must be rejected
+  SensorBatchResult bad;
+  EXPECT_FALSE(Decode(bytes.data(), bytes.size() - 1, bad));
+  EXPECT_FALSE(Decode(bytes.data(), bytes.size() - 44, bad));
+
+  // 2. Empty bounding box list with kSensorOutBoundingBoxes set encodes 4B count=0
+  SensorBatchResult emptyBoxRes = res;
+  emptyBoxRes.results[0].bounding_boxes.clear();
+  const auto emptyBoxBytes = Encode(emptyBoxRes);
+  EXPECT_EQ(bytes.size() - 2u * 44u, emptyBoxBytes.size());
+  ASSERT_TRUE(Decode(emptyBoxBytes.data(), emptyBoxBytes.size(), out));
+  ASSERT_EQ(1u, out.results.size());
+  EXPECT_TRUE(out.results[0].bounding_boxes.empty());
+
+  // 3. Backward compatibility: without kSensorOutBoundingBoxes bit, 0 extra
+  // bytes are emitted (4 bytes smaller than emptyBoxBytes) and reusing `out`
+  // clears any prior bounding_boxes!
+  SensorBatchResult legacyRes;
+  SensorResultItem legacyItem;
+  legacyItem.sensor_id = 88;
+  legacyItem.kind = SensorKind::BoundingBoxCamera;
+  legacyItem.width = 640;
+  legacyItem.height = 480;
+  legacyItem.output_mask = 0u;
+  legacyRes.results.push_back(legacyItem);
+  const auto legacyBytes = Encode(legacyRes);
+  EXPECT_EQ(emptyBoxBytes.size() - 4u, legacyBytes.size());
+
+  // Re-decode into `out` after loading boxes to verify stale boxes are cleared
+  ASSERT_TRUE(Decode(bytes.data(), bytes.size(), out));
+  ASSERT_EQ(2u, out.results[0].bounding_boxes.size());
+  ASSERT_TRUE(Decode(legacyBytes.data(), legacyBytes.size(), out));
+  ASSERT_EQ(1u, out.results.size());
+  EXPECT_TRUE(out.results[0].bounding_boxes.empty());
+}

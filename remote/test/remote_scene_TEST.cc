@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 
+#include <gz/common/Image.hh>
 #include <gz/common/Mesh.hh>
 #include <gz/common/SubMesh.hh>
 #include <gz/math/Inertial.hh>
@@ -31,24 +32,37 @@
 
 #include "gz/rendering/ArrowVisual.hh"
 #include "gz/rendering/AxisVisual.hh"
+#include "gz/rendering/BoundingBox.hh"
+#include "gz/rendering/BoundingBoxCamera.hh"
+#include "gz/rendering/CameraLens.hh"
 #include "gz/rendering/COMVisual.hh"
+#include "gz/rendering/DistortionPass.hh"
 #include "gz/rendering/FrustumVisual.hh"
+#include "gz/rendering/GaussianNoisePass.hh"
 #include "gz/rendering/GraphicsAPI.hh"
 #include "gz/rendering/Grid.hh"
 #include "gz/rendering/GizmoVisual.hh"
 #include "gz/rendering/Image.hh"
 #include "gz/rendering/InertiaVisual.hh"
 #include "gz/rendering/JointVisual.hh"
+#include "gz/rendering/LensFlarePass.hh"
 #include "gz/rendering/LightVisual.hh"
 #include "gz/rendering/Material.hh"
 #include "gz/rendering/Mesh.hh"
 #include "gz/rendering/MeshDescriptor.hh"
+#include "gz/rendering/PixelBuffer.hh"
 #include "gz/rendering/PixelFormat.hh"
+#include "gz/rendering/RayQuery.hh"
+#include "gz/rendering/RenderPassSystem.hh"
 #include "gz/rendering/Text.hh"
+#include "gz/rendering/Utils.hh"
+#include "gz/rendering/WideAngleCamera.hh"
 #include "gz/rendering/WireBox.hh"
 #include "gz/rendering/remote/RemoteLight.hh"
 #include "gz/rendering/remote/RemoteMaterial.hh"
+#include "gz/rendering/remote/RemoteRayQuery.hh"
 #include "gz/rendering/remote/RemoteRenderEngine.hh"
+#include "gz/rendering/remote/RemoteRenderPass.hh"
 #include "gz/rendering/remote/RemoteScene.hh"
 #include "gz/rendering/remote/RemoteSensor.hh"
 #include "gz/rendering/remote/RemoteViewportInterface.hh"
@@ -232,7 +246,15 @@ TEST(RemoteSceneTest, ShadowGraphReadsAndDirtyBatching)
     if (su.name == "phys_cam")
     {
       checkedPhysCam = true;
-      EXPECT_EQ(2u, su.properties.size());
+      bool hasExposure = false;
+      bool hasTonemap = false;
+      for (const auto &kv : su.properties)
+      {
+        if (kv.key == remote::props::kExposureEv) hasExposure = true;
+        if (kv.key == remote::props::kTonemapper) hasTonemap = true;
+      }
+      EXPECT_TRUE(hasExposure);
+      EXPECT_TRUE(hasTonemap);
     }
     else if (su.name == "rt_lidar")
     {
@@ -1203,6 +1225,905 @@ TEST(RemoteSceneTest, DebugVisualsAndOverlaySerialization)
   EXPECT_TRUE(destroyedComSphere);
   EXPECT_TRUE(destroyedInertiaBox);
   EXPECT_GE(b3.destroy_dynamic_geoms.size(), 3u);
+
+  eng->Destroy();
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteSceneTest, Phase2RenderPassIsolationAndEffects)
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  ASSERT_NE(nullptr, eng);
+  ASSERT_TRUE(eng->Load({{"offline", "true"}, {"role", "authoritative"}}));
+  ASSERT_TRUE(eng->Init());
+
+  // 1. Per-instance RenderPassSystem isolation
+  RenderPassSystemPtr rps = eng->RenderPassSystem();
+  ASSERT_NE(nullptr, rps);
+  auto distPass = std::dynamic_pointer_cast<DistortionPass>(
+      rps->Create<DistortionPass>());
+  auto noisePass = std::dynamic_pointer_cast<GaussianNoisePass>(
+      rps->Create<GaussianNoisePass>());
+  auto flarePass = std::dynamic_pointer_cast<LensFlarePass>(
+      rps->Create<LensFlarePass>());
+  ASSERT_NE(nullptr, distPass);
+  ASSERT_NE(nullptr, noisePass);
+  ASSERT_NE(nullptr, flarePass);
+  EXPECT_NE(nullptr, std::dynamic_pointer_cast<RemoteDistortionPass>(distPass));
+  EXPECT_NE(nullptr, std::dynamic_pointer_cast<RemoteGaussianNoisePass>(noisePass));
+  EXPECT_NE(nullptr, std::dynamic_pointer_cast<RemoteLensFlarePass>(flarePass));
+
+  // A separate RenderPassSystem without local registrations must not return
+  // Remote*Pass instances (preserving Ogre2/Ogre engine isolation).
+  RenderPassSystem isolatedRps;
+  auto isolatedDist = isolatedRps.Create<DistortionPass>();
+  EXPECT_EQ(nullptr, std::dynamic_pointer_cast<RemoteDistortionPass>(isolatedDist));
+
+  auto baseScene = eng->CreateScene("phase2_rp_scene");
+  auto scene = std::dynamic_pointer_cast<RemoteScene>(baseScene);
+  ASSERT_NE(nullptr, scene);
+
+  // 2. RemoteDistortionPass warps pixels and is idempotent across multiple Copy()
+  auto cam = std::dynamic_pointer_cast<RemoteCamera>(scene->CreateCamera("dist_cam"));
+  ASSERT_NE(nullptr, cam);
+  cam->SetImageWidth(32u);
+  cam->SetImageHeight(32u);
+  cam->SetImageFormat(PF_R8G8B8);
+  cam->SetHFOV(math::Angle(1.2));
+  distPass->SetK1(-0.35);
+  distPass->SetK2(0.05);
+  distPass->SetCenter(math::Vector2d(0.5, 0.5));
+  distPass->SetEnabled(true);
+  cam->AddRenderPass(distPass);
+
+  remote::SensorResultItem rgbRes;
+  rgbRes.width = 32u;
+  rgbRes.height = 32u;
+  rgbRes.pixel_format = static_cast<uint32_t>(PF_R8G8B8);
+  rgbRes.output_mask = remote::kSensorOutRgb;
+  rgbRes.rgb_data.resize(32u * 32u * 3u);
+  for (uint32_t y = 0; y < 32u; ++y)
+  {
+    for (uint32_t x = 0; x < 32u; ++x)
+    {
+      const size_t idx = (y * 32u + x) * 3u;
+      const uint8_t v = (((x / 4u) + (y / 4u)) & 1u) ? 240u : 20u;
+      rgbRes.rgb_data[idx + 0] = v;
+      rgbRes.rgb_data[idx + 1] = static_cast<uint8_t>(x * 8u);
+      rgbRes.rgb_data[idx + 2] = static_cast<uint8_t>(y * 8u);
+    }
+  }
+  cam->ApplyBatchResult(rgbRes);
+  cam->PostRender();
+
+  Image warped1 = cam->CreateImage();
+  Image warped2 = cam->CreateImage();
+  cam->Copy(warped1);
+  cam->Copy(warped2);
+  EXPECT_EQ(0, std::memcmp(warped1.Data(), warped2.Data(), warped1.MemorySize()));
+  EXPECT_NE(0, std::memcmp(warped1.Data(), rgbRes.rgb_data.data(), warped1.MemorySize()));
+
+  // 3. RemoteGaussianNoisePass perturbs color, depth (preserving +/-inf), & thermal
+  cam->RemoveAllRenderPasses();
+  noisePass->SetMean(0.0);
+  noisePass->SetStdDev(0.15);
+  noisePass->SetEnabled(true);
+  cam->AddRenderPass(noisePass);
+
+  remote::SensorResultItem flatRgb = rgbRes;
+  std::fill(flatRgb.rgb_data.begin(), flatRgb.rgb_data.end(), uint8_t{128u});
+  cam->ApplyBatchResult(flatRgb);
+  cam->PostRender();
+  Image noisedRgb = cam->CreateImage();
+  cam->Copy(noisedRgb);
+  int rgbDiffCount = 0;
+  const auto *nr = noisedRgb.Data<unsigned char>();
+  for (size_t i = 0; i < noisedRgb.MemorySize(); ++i)
+  {
+    if (nr[i] != 128u)
+      ++rgbDiffCount;
+  }
+  EXPECT_GT(rgbDiffCount, 100);
+
+  auto depthCam = std::dynamic_pointer_cast<RemoteDepthCamera>(
+      scene->CreateDepthCamera("noise_depth_cam"));
+  ASSERT_NE(nullptr, depthCam);
+  depthCam->SetImageWidth(16u);
+  depthCam->SetImageHeight(16u);
+  auto depthNoise = std::dynamic_pointer_cast<GaussianNoisePass>(
+      rps->Create<GaussianNoisePass>());
+  depthNoise->SetMean(0.0);
+  depthNoise->SetStdDev(0.05);
+  depthNoise->SetEnabled(true);
+  depthCam->AddRenderPass(depthNoise);
+
+  remote::SensorResultItem depthRes;
+  depthRes.width = 16u;
+  depthRes.height = 16u;
+  depthRes.output_mask = remote::kSensorOutDepth;
+  depthRes.depth_data.assign(16u * 16u, 5.0f);
+  depthRes.depth_data[0] = math::INF_F;
+  depthRes.depth_data[1] = -math::INF_F;
+
+  std::vector<float> gotDepth;
+  auto depthConn = depthCam->ConnectNewDepthFrame(
+      [&](const float *_d, unsigned int _w, unsigned int _h, unsigned int,
+          const std::string &)
+      {
+        gotDepth.assign(_d, _d + static_cast<size_t>(_w) * _h);
+      });
+  depthCam->ApplyBatchResult(depthRes);
+  depthCam->PostRender();
+  ASSERT_EQ(256u, gotDepth.size());
+  EXPECT_TRUE(std::isinf(gotDepth[0]) && gotDepth[0] > 0.0f);
+  EXPECT_TRUE(std::isinf(gotDepth[1]) && gotDepth[1] < 0.0f);
+  int depthDiffs = 0;
+  for (size_t i = 2; i < gotDepth.size(); ++i)
+  {
+    if (std::abs(gotDepth[i] - 5.0f) > 1e-6f)
+      ++depthDiffs;
+  }
+  EXPECT_GT(depthDiffs, 50);
+
+  auto thermalCam = std::dynamic_pointer_cast<RemoteThermalCamera>(
+      scene->CreateThermalCamera("noise_thermal_cam"));
+  ASSERT_NE(nullptr, thermalCam);
+  thermalCam->SetImageWidth(16u);
+  thermalCam->SetImageHeight(16u);
+  thermalCam->SetImageFormat(PF_L16);
+  auto thermalNoise = std::dynamic_pointer_cast<GaussianNoisePass>(
+      rps->Create<GaussianNoisePass>());
+  thermalNoise->SetMean(0.0);
+  thermalNoise->SetStdDev(0.1);
+  thermalNoise->SetEnabled(true);
+  thermalCam->AddRenderPass(thermalNoise);
+
+  remote::SensorResultItem thRes;
+  thRes.width = 16u;
+  thRes.height = 16u;
+  thRes.output_mask = remote::kSensorOutThermal;
+  thRes.thermal_data.assign(256u, uint16_t{30000u});
+
+  std::vector<uint16_t> gotThermal;
+  auto thConn = thermalCam->ConnectNewThermalFrame(
+      [&](const uint16_t *_d, unsigned int _w, unsigned int _h, unsigned int,
+          const std::string &)
+      {
+        gotThermal.assign(_d, _d + static_cast<size_t>(_w) * _h);
+      });
+  thermalCam->ApplyBatchResult(thRes);
+  thermalCam->PostRender();
+  ASSERT_EQ(256u, gotThermal.size());
+  int thDiffs = 0;
+  for (uint16_t v : gotThermal)
+  {
+    if (v != 30000u)
+      ++thDiffs;
+  }
+  EXPECT_GT(thDiffs, 50);
+
+  // 4. RemoteLensFlarePass brightens dark image when directional light is in front
+  auto sun = scene->CreateDirectionalLight("flare_sun");
+  sun->SetDirection(-1.0, 0.0, 0.0);  // light shines from +X toward -X
+  scene->RootVisual()->AddChild(sun);
+
+  auto flareCam = std::dynamic_pointer_cast<RemoteCamera>(
+      scene->CreateCamera("flare_cam"));
+  flareCam->SetImageWidth(32u);
+  flareCam->SetImageHeight(32u);
+  flareCam->SetImageFormat(PF_R8G8B8);
+  flareCam->SetLocalPosition(0.0, 0.0, 0.0);
+  flareCam->SetLocalRotation(0.0, 0.0, 0.0);  // looking toward +X (into sun)
+  scene->RootVisual()->AddChild(flareCam);
+
+  flarePass->Init(scene);
+  flarePass->SetLight(sun);
+  flarePass->SetScale(2.0);
+  flarePass->SetColor(math::Vector3d(1.0, 0.9, 0.7));
+  flarePass->SetOcclusionSteps(0u);  // offline mode: no ray-pick backend
+  flarePass->SetEnabled(true);
+  flareCam->AddRenderPass(flarePass);
+
+  flareCam->PreRender();
+  remote::SensorResultItem blackRes;
+  blackRes.width = 32u;
+  blackRes.height = 32u;
+  blackRes.pixel_format = static_cast<uint32_t>(PF_R8G8B8);
+  blackRes.output_mask = remote::kSensorOutRgb;
+  blackRes.rgb_data.assign(32u * 32u * 3u, 0u);
+  flareCam->ApplyBatchResult(blackRes);
+  flareCam->PostRender();
+
+  Image flareImg = flareCam->CreateImage();
+  flareCam->Copy(flareImg);
+  uint64_t brightSum = 0u;
+  const auto *fp = flareImg.Data<unsigned char>();
+  for (size_t i = 0; i < flareImg.MemorySize(); ++i)
+    brightSum += fp[i];
+  EXPECT_GT(brightSum, 1000u);
+
+  // When light is behind the camera (+X direction => source at -X), no flare
+  sun->SetDirection(1.0, 0.0, 0.0);
+  flareCam->PreRender();
+  flareCam->ApplyBatchResult(blackRes);
+  flareCam->PostRender();
+  flareCam->Copy(flareImg);
+  uint64_t behindSum = 0u;
+  for (size_t i = 0; i < flareImg.MemorySize(); ++i)
+    behindSum += fp[i];
+  EXPECT_EQ(0u, behindSum);
+
+  eng->Destroy();
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteSceneTest, Phase2CameraFormatsCustomProjectionAndSaveFrame)
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  ASSERT_NE(nullptr, eng);
+  ASSERT_TRUE(eng->Load({{"offline", "true"}, {"role", "authoritative"}}));
+  ASSERT_TRUE(eng->Init());
+
+  auto baseScene = eng->CreateScene("phase2_cam_fmt_scene");
+  auto scene = std::dynamic_pointer_cast<RemoteScene>(baseScene);
+  ASSERT_NE(nullptr, scene);
+  scene->SetBackgroundColor(math::Color(0.25f, 0.5f, 0.75f, 1.0f));
+
+  auto cam = std::dynamic_pointer_cast<RemoteCamera>(scene->CreateCamera("fmt_cam"));
+  ASSERT_NE(nullptr, cam);
+  cam->SetImageWidth(4u);
+  cam->SetImageHeight(4u);
+  cam->SetAntiAliasing(4u);
+  cam->SetAspectRatio(1.5);
+  scene->RootVisual()->AddChild(cam);
+
+  // Custom projection matrix round-trip + wire serialization
+  const math::Matrix4d defaultProj = cam->ProjectionMatrix();
+  math::Matrix4d customProj(
+      1.8, 0.0, 0.15, 0.0,
+      0.0, 2.4, -0.05, 0.0,
+      0.0, 0.0, -1.002, -0.2002,
+      0.0, 0.0, -1.0, 0.0);
+  cam->SetProjectionMatrix(customProj);
+  EXPECT_EQ(customProj, cam->ProjectionMatrix());
+
+  const auto suCustom = cam->ToSensorUpsert();
+  bool foundAa = false, foundAspect = false, foundBg = false, foundProj = false;
+  for (const auto &kv : suCustom.properties)
+  {
+    if (kv.key == remote::props::kAntiAliasing)
+    {
+      foundAa = true;
+      EXPECT_EQ(4, kv.int_val);
+    }
+    else if (kv.key == remote::props::kAspectRatio)
+    {
+      foundAspect = true;
+      EXPECT_NEAR(1.5, kv.double_val, 1e-6);
+    }
+    else if (kv.key == remote::props::kBackgroundColor)
+    {
+      foundBg = true;
+      EXPECT_NEAR(0.25f, kv.vec_val[0], 1e-5f);
+      EXPECT_NEAR(0.5f, kv.vec_val[1], 1e-5f);
+      EXPECT_NEAR(0.75f, kv.vec_val[2], 1e-5f);
+    }
+    else if (kv.key == remote::props::kProjectionMatrix)
+    {
+      foundProj = true;
+      ASSERT_EQ(64u, kv.bytes_val.size());
+      float m[16];
+      std::memcpy(m, kv.bytes_val.data(), 64u);
+      EXPECT_NEAR(1.8f, m[0], 1e-5f);
+      EXPECT_NEAR(0.15f, m[2], 1e-5f);
+      EXPECT_NEAR(2.4f, m[5], 1e-5f);
+      EXPECT_NEAR(-0.05f, m[6], 1e-5f);
+      EXPECT_NEAR(-1.0f, m[14], 1e-5f);
+    }
+  }
+  EXPECT_TRUE(foundAa);
+  EXPECT_TRUE(foundAspect);
+  EXPECT_TRUE(foundBg);
+  EXPECT_TRUE(foundProj);
+
+  // SetProjectionType resets custom projection matrix
+  cam->SetProjectionType(CameraProjectionType::CPT_PERSPECTIVE);
+  EXPECT_NE(customProj, cam->ProjectionMatrix());
+  EXPECT_EQ(defaultProj, cam->ProjectionMatrix());
+
+  // Pixel formats: PF_L16, PF_FLOAT32_R, PF_BAYER_{RGGB8,BGGR8,GBRG8,GRBG8}
+  remote::SensorResultItem rgbRes;
+  rgbRes.width = 4u;
+  rgbRes.height = 4u;
+  rgbRes.pixel_format = static_cast<uint32_t>(PF_R8G8B8);
+  rgbRes.output_mask = remote::kSensorOutRgb;
+  rgbRes.rgb_data.resize(4u * 4u * 3u);
+  for (size_t i = 0; i < 16u; ++i)
+  {
+    rgbRes.rgb_data[i * 3 + 0] = static_cast<uint8_t>(10u + i * 5u);  // R
+    rgbRes.rgb_data[i * 3 + 1] = static_cast<uint8_t>(80u + i * 4u);  // G
+    rgbRes.rgb_data[i * 3 + 2] = static_cast<uint8_t>(160u + i * 3u); // B
+  }
+  cam->ApplyBatchResult(rgbRes);
+  cam->PostRender();
+
+  // Reference RGB image for convertRGBToBayer verification
+  Image refRgb(4u, 4u, PF_R8G8B8);
+  cam->Copy(refRgb);
+
+  // PF_L16
+  Image imgL16(4u, 4u, PF_L16);
+  cam->Copy(imgL16);
+  const auto *l16 = imgL16.Data<uint16_t>();
+  const uint32_t expectedLum0 = (77u * 10u + 150u * 80u + 29u * 160u) >> 8;
+  EXPECT_EQ(static_cast<uint16_t>(expectedLum0 * 257u), l16[0]);
+
+  // PF_FLOAT32_R
+  Image imgF32(4u, 4u, PF_FLOAT32_R);
+  cam->Copy(imgF32);
+  const auto *f32 = imgF32.Data<float>();
+  const float expectedF0 = (0.299f * 10.f + 0.587f * 80.f + 0.114f * 160.f) / 255.0f;
+  EXPECT_NEAR(expectedF0, f32[0], 1e-4f);
+
+  // All 4 Bayer formats via Copy() and CopyTo()
+  for (PixelFormat bfmt : {PF_BAYER_RGGB8, PF_BAYER_BGGR8,
+                           PF_BAYER_GBRG8, PF_BAYER_GRBG8})
+  {
+    Image expectedBayer = convertRGBToBayer(refRgb, bfmt);
+    Image gotBayer(4u, 4u, bfmt);
+    cam->Copy(gotBayer);
+    EXPECT_EQ(0, std::memcmp(
+        expectedBayer.Data(), gotBayer.Data(), gotBayer.MemorySize()));
+
+    std::vector<unsigned char> buf(16u, 0u);
+    PixelBuffer pb(4u, 4u, bfmt, buf.data(), buf.size());
+    EXPECT_TRUE(cam->CopyTo(pb));
+    EXPECT_EQ(0, std::memcmp(expectedBayer.Data(), buf.data(), 16u));
+  }
+
+  // SaveFrame writes a valid PNG file
+  const std::string pngPath = "/tmp/gz_remote_save_frame_unit_test.png";
+  EXPECT_TRUE(cam->SaveFrame(pngPath));
+  common::Image loaded;
+  EXPECT_EQ(0, loaded.Load(pngPath));
+  EXPECT_EQ(4u, loaded.Width());
+  EXPECT_EQ(4u, loaded.Height());
+  std::remove(pngPath.c_str());
+
+  eng->Destroy();
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteSceneTest, Phase2DepthThermalSegmentationAndGpuRaysParity)
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  ASSERT_NE(nullptr, eng);
+  ASSERT_TRUE(eng->Load({{"offline", "true"}, {"role", "authoritative"}}));
+  ASSERT_TRUE(eng->Init());
+
+  auto baseScene = eng->CreateScene("phase2_sensors_scene");
+  auto scene = std::dynamic_pointer_cast<RemoteScene>(baseScene);
+  ASSERT_NE(nullptr, scene);
+
+  // 1. Visual metadata: temperature URI + minTemp/maxTemp, int temperature,
+  //    laser_retro clamped [0, 2000], and nested top_level_node_id
+  auto modelVis = std::dynamic_pointer_cast<RemoteVisual>(
+      scene->CreateVisual("robot_model"));
+  auto linkVis = std::dynamic_pointer_cast<RemoteVisual>(
+      scene->CreateVisual("robot_link"));
+  auto leafVis = std::dynamic_pointer_cast<RemoteVisual>(
+      scene->CreateVisual("robot_leaf_geom"));
+  scene->RootVisual()->AddChild(modelVis);
+  modelVis->AddChild(linkVis);
+  linkVis->AddChild(leafVis);
+
+  leafVis->SetUserData("temperature", std::string("file:///thermal_map.png"));
+  leafVis->SetUserData("minTemp", 280.0f);
+  leafVis->SetUserData("maxTemp", 340.0);
+  leafVis->SetUserData("laser_retro", 2500.0);  // should clamp to 2000.0
+  leafVis->SetUserData("label", 17);
+
+  const auto leafUpsert = leafVis->ToNodeUpsert();
+  EXPECT_EQ(17u, leafUpsert.label);
+  EXPECT_FALSE(leafUpsert.has_temperature);  // URI map, not uniform scalar
+  bool hasMapUri = false, hasMinT = false, hasMaxT = false;
+  bool hasRetro = false, hasTopId = false;
+  for (const auto &kv : leafUpsert.properties)
+  {
+    if (kv.key == remote::props::kTemperatureMapUri)
+    {
+      hasMapUri = true;
+      EXPECT_EQ("file:///thermal_map.png", kv.str_val);
+    }
+    else if (kv.key == remote::props::kTemperatureMin)
+    {
+      hasMinT = true;
+      EXPECT_FLOAT_EQ(280.0f, kv.vec_val[0]);
+    }
+    else if (kv.key == remote::props::kTemperatureMax)
+    {
+      hasMaxT = true;
+      EXPECT_FLOAT_EQ(340.0f, kv.vec_val[0]);
+    }
+    else if (kv.key == remote::props::kLaserRetro)
+    {
+      hasRetro = true;
+      EXPECT_FLOAT_EQ(2000.0f, kv.vec_val[0]);
+    }
+    else if (kv.key == remote::props::kTopLevelNodeId)
+    {
+      hasTopId = true;
+      EXPECT_EQ(static_cast<int64_t>(modelVis->Id()), kv.int_val);
+    }
+  }
+  EXPECT_TRUE(hasMapUri);
+  EXPECT_TRUE(hasMinT);
+  EXPECT_TRUE(hasMaxT);
+  EXPECT_TRUE(hasRetro);
+  EXPECT_TRUE(hasTopId);
+
+  // Integer scalar temperature
+  linkVis->SetUserData("temperature", 315);
+  const auto linkUpsert = linkVis->ToNodeUpsert();
+  EXPECT_TRUE(linkUpsert.has_temperature);
+  EXPECT_FLOAT_EQ(315.0f, linkUpsert.temperature);
+
+  // 2. RemoteThermalCamera: dirty setters, wire props, and PF_L8 external widen
+  auto thCam = std::dynamic_pointer_cast<RemoteThermalCamera>(
+      scene->CreateThermalCamera("th_cam"));
+  thCam->SetImageWidth(4u);
+  thCam->SetImageHeight(2u);
+  thCam->SetImageFormat(PF_L8);
+  thCam->SetAmbientTemperature(295.0f);
+  thCam->SetAmbientTemperatureRange(4.0f);
+  thCam->SetMinTemperature(250.0f);
+  thCam->SetMaxTemperature(400.0f);
+  thCam->SetLinearResolution(0.05f);
+  thCam->SetHeatSourceTemperatureRange(6.5f);
+  scene->RootVisual()->AddChild(thCam);
+
+  const auto thSu = thCam->ToSensorUpsert();
+  EXPECT_FLOAT_EQ(295.0f, thSu.ambient_temp);
+  EXPECT_FLOAT_EQ(250.0f, thSu.thermal_min_temp);
+  EXPECT_FLOAT_EQ(400.0f, thSu.thermal_max_temp);
+  EXPECT_FLOAT_EQ(0.05f, thSu.thermal_resolution);
+  bool foundAmbRange = false, foundHeatRange = false;
+  for (const auto &kv : thSu.properties)
+  {
+    if (kv.key == remote::props::kThermalAmbientRange)
+    {
+      foundAmbRange = true;
+      EXPECT_FLOAT_EQ(4.0f, kv.vec_val[0]);
+    }
+    else if (kv.key == remote::props::kThermalHeatSourceRange)
+    {
+      foundHeatRange = true;
+      EXPECT_FLOAT_EQ(6.5f, kv.vec_val[0]);
+    }
+  }
+  EXPECT_TRUE(foundAmbRange);
+  EXPECT_TRUE(foundHeatRange);
+
+  // Inline PF_L8 clamps values to [0..255]
+  remote::SensorResultItem thRes;
+  thRes.width = 4u;
+  thRes.height = 2u;
+  thRes.thermal_data = {10u, 200u, 300u, 0u, 50u, 100u, 255u, 400u};
+  std::vector<uint16_t> gotTh;
+  auto thConn = thCam->ConnectNewThermalFrame(
+      [&](const uint16_t *_d, unsigned int _w, unsigned int _h, unsigned int,
+          const std::string &_fmt)
+      {
+        EXPECT_EQ("L8", _fmt);
+        gotTh.assign(_d, _d + static_cast<size_t>(_w) * _h);
+      });
+  thCam->ApplyBatchResult(thRes);
+  thCam->PostRender();
+  ASSERT_EQ(8u, gotTh.size());
+  EXPECT_EQ(10u, gotTh[0]);
+  EXPECT_EQ(200u, gotTh[1]);
+  EXPECT_EQ(255u, gotTh[2]);
+  EXPECT_EQ(255u, gotTh[7]);
+
+  // Regression (#463): External PF_L8 Thermal plane carrying 2-byte uint16_t
+  // pixels (Filament/Bevy convention: stride = w*2, byte_length = w*h*2) must
+  // use zero-copy uint16_t path without zebra-zero widening, while a genuine
+  // 1-byte/px PF_L8 external plane (stride = w, byte_length = w*h) widens.
+  {
+    remote::SensorBufferPoolWriter poolWriter16;
+    ASSERT_TRUE(poolWriter16.Create(
+        9101u, 4u * 2u * sizeof(uint16_t),
+        remote::MakeShmSensorName("ut_th_l8_u16", 9101u, 1u), 1u,
+        remote::PreferredSensorBufferKind()));
+    uint32_t slotIdx16 = 0u;
+    uint8_t *slot16 = poolWriter16.BeginWrite(slotIdx16);
+    ASSERT_NE(nullptr, slot16);
+    const uint16_t expectedU16[8] = {94u, 98u, 102u, 110u, 120u, 130u, 140u, 145u};
+    std::memcpy(slot16, expectedU16, sizeof(expectedU16));
+    const uint64_t seq16 = poolWriter16.EndWrite(slotIdx16);
+
+    remote::SensorResultItem extU16Res;
+    extU16Res.width = 4u;
+    extU16Res.height = 2u;
+    extU16Res.output_mask = remote::kSensorOutThermal;
+    extU16Res.thermal_buf = poolWriter16.MakeDescriptor(
+        slotIdx16, seq16, 0u, sizeof(expectedU16), 4u, 2u,
+        4u * sizeof(uint16_t), static_cast<uint32_t>(PF_L8));
+    gotTh.clear();
+    thCam->ApplyBatchResult(extU16Res);
+    thCam->PostRender();
+    ASSERT_EQ(8u, gotTh.size());
+    for (size_t i = 0; i < 8u; ++i)
+      EXPECT_EQ(expectedU16[i], gotTh[i]);
+
+    remote::SensorBufferPoolWriter poolWriter8;
+    ASSERT_TRUE(poolWriter8.Create(
+        9102u, 8u,
+        remote::MakeShmSensorName("ut_th_l8_u8", 9102u, 1u), 1u,
+        remote::PreferredSensorBufferKind()));
+    uint32_t slotIdx8 = 0u;
+    uint8_t *slot8 = poolWriter8.BeginWrite(slotIdx8);
+    ASSERT_NE(nullptr, slot8);
+    const uint8_t expectedU8[8] = {94u, 98u, 102u, 110u, 120u, 130u, 140u, 145u};
+    std::memcpy(slot8, expectedU8, sizeof(expectedU8));
+    const uint64_t seq8 = poolWriter8.EndWrite(slotIdx8);
+
+    remote::SensorResultItem extU8Res;
+    extU8Res.width = 4u;
+    extU8Res.height = 2u;
+    extU8Res.output_mask = remote::kSensorOutThermal;
+    extU8Res.thermal_buf = poolWriter8.MakeDescriptor(
+        slotIdx8, seq8, 0u, sizeof(expectedU8), 4u, 2u,
+        4u, static_cast<uint32_t>(PF_L8));
+    gotTh.clear();
+    thCam->ApplyBatchResult(extU8Res);
+    thCam->PostRender();
+    ASSERT_EQ(8u, gotTh.size());
+    for (size_t i = 0; i < 8u; ++i)
+      EXPECT_EQ(static_cast<uint16_t>(expectedU8[i]), gotTh[i]);
+
+    thCam->ReleaseExternalBuffers();
+    poolWriter16.Close(true);
+    poolWriter8.Close(true);
+  }
+
+  // 3. RemoteSegmentationCamera: dirty setters, BackgroundLabel->Color,
+  //    SegmentationData(), and deterministic LabelMapFromColoredBuffer()
+  auto segCam = std::dynamic_pointer_cast<RemoteSegmentationCamera>(
+      scene->CreateSegmentationCamera("seg_cam"));
+  segCam->SetImageWidth(3u);
+  segCam->SetImageHeight(1u);
+  segCam->SetSegmentationType(SegmentationType::ST_PANOPTIC);
+  segCam->EnableColoredMap(true);
+  segCam->SetBackgroundLabel(5);
+  EXPECT_NEAR(5.0f / 255.0f, segCam->BackgroundColor().R(), 1e-4f);
+  scene->RootVisual()->AddChild(segCam);
+
+  const auto segSu = segCam->ToSensorUpsert();
+  EXPECT_EQ(static_cast<uint8_t>(SegmentationType::ST_PANOPTIC),
+            segSu.segmentation_type);
+  bool foundBgLbl = false, foundBgCol = false, foundColored = false;
+  for (const auto &kv : segSu.properties)
+  {
+    if (kv.key == remote::props::kSegBackgroundLabel)
+    {
+      foundBgLbl = true;
+      EXPECT_EQ(5, kv.int_val);
+    }
+    else if (kv.key == remote::props::kSegBackgroundColor)
+    {
+      foundBgCol = true;
+      EXPECT_NEAR(5.0f / 255.0f, kv.vec_val[0], 1e-4f);
+    }
+    else if (kv.key == remote::props::kSegColoredMap)
+    {
+      foundColored = true;
+      EXPECT_TRUE(kv.bool_val);
+    }
+  }
+  EXPECT_TRUE(foundBgLbl);
+  EXPECT_TRUE(foundBgCol);
+  EXPECT_TRUE(foundColored);
+
+  // Panoptic result: px0=background(inst=0), px1=(label=7, inst=3),
+  // px2=(label=12, inst=260 = 1*256 + 4)
+  remote::SensorResultItem panRes;
+  panRes.width = 3u;
+  panRes.height = 1u;
+  panRes.rgb_data = {5, 5, 5, 255, 0, 0, 0, 255, 0};
+  panRes.semantic_id_data = {
+      (5u << 16) | 0u,
+      (7u << 16) | 3u,
+      (12u << 16) | 260u,
+  };
+  segCam->ApplyBatchResultMutable(panRes);
+  ASSERT_NE(nullptr, segCam->SegmentationData());
+  EXPECT_EQ(255u, segCam->SegmentationData()[3]);
+
+  std::vector<uint8_t> labelMap(9u, 0u);
+  segCam->LabelMapFromColoredBuffer(labelMap.data());
+  // px0 background -> [5, 5, 5]
+  EXPECT_EQ(5u, labelMap[0]);
+  EXPECT_EQ(5u, labelMap[1]);
+  EXPECT_EQ(5u, labelMap[2]);
+  // px1 -> [inst_lo=3, inst_hi=0, label=7]
+  EXPECT_EQ(3u, labelMap[3]);
+  EXPECT_EQ(0u, labelMap[4]);
+  EXPECT_EQ(7u, labelMap[5]);
+  // px2 -> [inst_lo=4, inst_hi=1, label=12]
+  EXPECT_EQ(4u, labelMap[6]);
+  EXPECT_EQ(1u, labelMap[7]);
+  EXPECT_EQ(12u, labelMap[8]);
+
+  // Semantic mode LabelMapFromColoredBuffer -> [label, label, label]
+  segCam->SetSegmentationType(SegmentationType::ST_SEMANTIC);
+  remote::SensorResultItem semRes;
+  semRes.width = 3u;
+  semRes.height = 1u;
+  semRes.rgb_data = {5, 5, 5, 200, 10, 10, 10, 200, 10};
+  semRes.semantic_id_data = {5u, 9u, 21u};
+  segCam->ApplyBatchResult(semRes);
+  segCam->LabelMapFromColoredBuffer(labelMap.data());
+  EXPECT_EQ(9u, labelMap[3]);
+  EXPECT_EQ(9u, labelMap[4]);
+  EXPECT_EQ(9u, labelMap[5]);
+  EXPECT_EQ(21u, labelMap[6]);
+  EXPECT_EQ(21u, labelMap[7]);
+  EXPECT_EQ(21u, labelMap[8]);
+
+  // 4. RemoteDepthCamera custom projection shifts synthesized point cloud
+  auto dCam = std::dynamic_pointer_cast<RemoteDepthCamera>(
+      scene->CreateDepthCamera("custom_proj_depth"));
+  dCam->SetImageWidth(4u);
+  dCam->SetImageHeight(4u);
+  std::vector<float> pcDefault, pcShifted;
+  auto pcConn = dCam->ConnectNewRgbPointCloud(
+      [&](const float *_d, unsigned int _w, unsigned int _h, unsigned int _c,
+          const std::string &)
+      {
+        pcShifted.assign(_d, _d + static_cast<size_t>(_w) * _h * _c);
+      });
+  remote::SensorResultItem dRes;
+  dRes.width = 4u;
+  dRes.height = 4u;
+  dRes.depth_data.assign(16u, 2.0f);
+  dRes.rgb_data.assign(16u * 3u, 100u);
+  dCam->ApplyBatchResult(dRes);
+  dCam->PostRender();
+  pcDefault = pcShifted;
+
+  // Shift principal point P(0,2) = 0.5 -> Y coordinates shift significantly
+  math::Matrix4d shiftedProj = dCam->ProjectionMatrix();
+  shiftedProj(0, 2) = 0.5;
+  dCam->SetProjectionMatrix(shiftedProj);
+  dCam->ApplyBatchResult(dRes);
+  dCam->PostRender();
+  ASSERT_EQ(pcDefault.size(), pcShifted.size());
+  EXPECT_GT(std::abs(pcShifted[1] - pcDefault[1]), 0.2f);
+
+  // 5. RemoteGpuRays: dynamic clamp bounds + resolution setters mark dirty
+  auto rays = std::dynamic_pointer_cast<RemoteGpuRays>(
+      scene->CreateGpuRays("clamp_lidar"));
+  rays->SetRayCount(4);
+  rays->SetVerticalRayCount(1);
+  rays->SetClamp(true);
+  rays->SetNearClipPlane(0.5);
+  rays->SetFarClipPlane(10.0);
+  EXPECT_FLOAT_EQ(0.5f, rays->dataMinVal);
+  EXPECT_FLOAT_EQ(10.0f, rays->dataMaxVal);
+
+  scene->PreRender();
+  const uint64_t flushBeforeRes = scene->FlushCount();
+  rays->SetHorizontalResolution(2.0);
+  rays->SetVerticalResolution(1.0);
+  scene->PreRender();
+  EXPECT_GT(scene->FlushCount(), flushBeforeRes);
+
+  remote::SensorResultItem rayRes;
+  rayRes.width = 4u;
+  rayRes.height = 1u;
+  rayRes.depth_data = {0.1f, 3.0f, 15.0f, math::INF_F};
+  rays->ApplyBatchResult(rayRes);
+  const float *rayData = rays->Data();
+  ASSERT_NE(nullptr, rayData);
+  EXPECT_FLOAT_EQ(0.5f, rayData[0]);
+  EXPECT_FLOAT_EQ(3.0f, rayData[3]);
+  EXPECT_FLOAT_EQ(10.0f, rayData[6]);
+  EXPECT_FLOAT_EQ(10.0f, rayData[9]);
+
+  eng->Destroy();
+}
+
+/////////////////////////////////////////////////
+TEST(RemoteSceneTest, Phase2BoundingBoxAndWideAngleParity)
+{
+  auto *eng = RemoteRenderEngine::Instance();
+  ASSERT_NE(nullptr, eng);
+  ASSERT_TRUE(eng->Load({{"offline", "true"}, {"role", "authoritative"}}));
+  ASSERT_TRUE(eng->Init());
+
+  auto baseScene = eng->CreateScene("phase2_bbox_wide_scene");
+  auto scene = std::dynamic_pointer_cast<RemoteScene>(baseScene);
+  ASSERT_NE(nullptr, scene);
+
+  // 1. RemoteBoundingBoxCamera: BoundingBoxKind mapping, batch result,
+  //    event delivery, and 2D/3D DrawBoundingBox()
+  auto bboxCam = std::dynamic_pointer_cast<RemoteBoundingBoxCamera>(
+      scene->CreateBoundingBoxCamera("bbox_cam"));
+  ASSERT_NE(nullptr, bboxCam);
+  bboxCam->SetImageWidth(64u);
+  bboxCam->SetImageHeight(64u);
+  bboxCam->SetHFOV(math::Angle(1.0472));
+  scene->RootVisual()->AddChild(bboxCam);
+
+  auto findBboxTypeProp = [](const remote::SensorUpsert &_su) -> int64_t
+  {
+    for (const auto &kv : _su.properties)
+    {
+      if (kv.key == remote::props::kBboxType)
+        return kv.int_val;
+    }
+    return -1;
+  };
+  bboxCam->SetBoundingBoxType(BoundingBoxType::BBT_VISIBLEBOX2D);
+  EXPECT_EQ(static_cast<int64_t>(remote::BoundingBoxKind::Visible2D),
+            findBboxTypeProp(bboxCam->ToSensorUpsert()));
+  bboxCam->SetBoundingBoxType(BoundingBoxType::BBT_FULLBOX2D);
+  EXPECT_EQ(static_cast<int64_t>(remote::BoundingBoxKind::Full2D),
+            findBboxTypeProp(bboxCam->ToSensorUpsert()));
+  bboxCam->SetBoundingBoxType(BoundingBoxType::BBT_BOX3D);
+  const auto bboxSu = bboxCam->ToSensorUpsert();
+  EXPECT_EQ(remote::SensorKind::BoundingBoxCamera, bboxSu.kind);
+  EXPECT_EQ(remote::kSensorOutBoundingBoxes, bboxSu.output_mask);
+  EXPECT_EQ(static_cast<int64_t>(remote::BoundingBoxKind::Box3D),
+            findBboxTypeProp(bboxSu));
+
+  std::vector<BoundingBox> receivedBoxes;
+  auto bboxConn = bboxCam->ConnectNewBoundingBoxes(
+      [&](const std::vector<BoundingBox> &_boxes)
+      {
+        receivedBoxes = _boxes;
+      });
+
+  remote::SensorResultItem boxRes;
+  boxRes.width = 64u;
+  boxRes.height = 64u;
+  boxRes.output_mask = remote::kSensorOutBoundingBoxes;
+  remote::BoundingBoxResult b3;
+  b3.label = 42u;
+  b3.center[0] = 0.0f;
+  b3.center[1] = 0.0f;
+  b3.center[2] = -4.0f;  // 4m in front of camera in GL view space
+  b3.size[0] = 1.0f;
+  b3.size[1] = 1.0f;
+  b3.size[2] = 1.0f;
+  b3.orientation[0] = 0.0f;
+  b3.orientation[1] = 0.0f;
+  b3.orientation[2] = 0.0f;
+  b3.orientation[3] = 1.0f;
+  boxRes.bounding_boxes.push_back(b3);
+
+  bboxCam->ApplyBatchResult(boxRes);
+  bboxCam->PostRender();
+  ASSERT_EQ(1u, receivedBoxes.size());
+  ASSERT_EQ(1u, bboxCam->BoundingBoxData().size());
+  EXPECT_EQ(42u, receivedBoxes[0].Label());
+  EXPECT_DOUBLE_EQ(-4.0, receivedBoxes[0].Center().Z());
+  EXPECT_EQ(math::Quaterniond::Identity, receivedBoxes[0].Orientation());
+
+  // 3D DrawBoundingBox draws green cube edges into RGB buffer
+  std::vector<unsigned char> canvas(64u * 64u * 3u, 0u);
+  bboxCam->DrawBoundingBox(canvas.data(), math::Color::Green, receivedBoxes[0]);
+  int greenPixels3D = 0;
+  for (size_t i = 0; i < 64u * 64u; ++i)
+  {
+    if (canvas[i * 3 + 1] > 200u)
+      ++greenPixels3D;
+  }
+  EXPECT_GT(greenPixels3D, 20);
+
+  // 2D DrawBoundingBox draws red rectangle border
+  bboxCam->SetBoundingBoxType(BoundingBoxType::BBT_VISIBLEBOX2D);
+  BoundingBox box2d;
+  box2d.SetLabel(1u);
+  box2d.SetCenter(math::Vector3d(32.0, 32.0, 0.0));
+  box2d.SetSize(math::Vector3d(20.0, 10.0, 0.0));
+  std::fill(canvas.begin(), canvas.end(), 0u);
+  bboxCam->DrawBoundingBox(canvas.data(), math::Color::Red, box2d);
+  // Top-left corner (22, 27) should be red; center (32, 32) remains black
+  EXPECT_EQ(255u, canvas[(27u * 64u + 22u) * 3u + 0u]);
+  EXPECT_EQ(0u, canvas[(32u * 64u + 32u) * 3u + 0u]);
+
+  // 2. RemoteWideAngleCamera: lens properties, Project3d(), PF_L8/PF_L16,
+  //    and RemoteRayQuery::SetFromCamera(wideCam, faceIdx, coord)
+  auto wideCam = std::dynamic_pointer_cast<RemoteWideAngleCamera>(
+      scene->CreateWideAngleCamera("wide_cam"));
+  ASSERT_NE(nullptr, wideCam);
+  wideCam->SetImageWidth(320u);
+  wideCam->SetImageHeight(240u);
+  wideCam->SetHFOV(math::Angle(2.6));
+  wideCam->SetEnvTextureSize(256u);
+
+  CameraLens lens;
+  lens.SetCustomMappingFunction(1.05, 4.0, AFT_TAN, 1.0, 0.0);
+  lens.SetType(MFT_CUSTOM);
+  lens.SetCutOffAngle(GZ_PI);
+  lens.SetScaleToHFOV(true);
+  wideCam->SetLens(lens);
+  scene->RootVisual()->AddChild(wideCam);
+
+  const auto wSu = wideCam->ToSensorUpsert();
+  EXPECT_EQ(remote::SensorKind::WideAngleCamera, wSu.kind);
+  std::set<std::string> lensKeys;
+  for (const auto &kv : wSu.properties)
+  {
+    if (kv.key.rfind("lens_", 0) == 0)
+      lensKeys.insert(kv.key);
+  }
+  EXPECT_EQ(9u, lensKeys.size());
+  EXPECT_TRUE(lensKeys.count(remote::props::kLensType));
+  EXPECT_TRUE(lensKeys.count(remote::props::kLensEnvTextureSize));
+
+  // Project3d verification matching integration/wide_angle_camera.cc
+  const math::Vector3d centerPt = wideCam->Project3d(math::Vector3d(2.0, 0.0, 0.0));
+  EXPECT_NEAR(160.0, centerPt.X(), 1e-3);
+  EXPECT_NEAR(120.0, centerPt.Y(), 1e-3);
+  EXPECT_NEAR(0.0, centerPt.Z(), 1e-5);
+
+  const math::Vector3d topLeftPt = wideCam->Project3d(math::Vector3d(1.0, 0.5, 0.5));
+  EXPECT_LT(topLeftPt.X(), 160.0);
+  EXPECT_LT(topLeftPt.Y(), 120.0);
+  EXPECT_GT(topLeftPt.Z(), 0.0);
+  EXPECT_LT(topLeftPt.Z(), 1.0);
+
+  const math::Vector3d botRightPt = wideCam->Project3d(math::Vector3d(1.0, -0.5, -0.5));
+  EXPECT_GT(botRightPt.X(), 160.0);
+  EXPECT_GT(botRightPt.Y(), 120.0);
+  EXPECT_GT(botRightPt.Z(), 0.0);
+  EXPECT_LT(botRightPt.Z(), 1.0);
+
+  // PF_L16 output from RGB8 batch result delivers 2 bytes/px without truncation
+  wideCam->SetImageWidth(4u);
+  wideCam->SetImageHeight(4u);
+  wideCam->SetImageFormat(PF_L16);
+  std::vector<uint16_t> wideL16;
+  auto wideConn = wideCam->ConnectNewWideAngleFrame(
+      [&](const unsigned char *_d, unsigned int _w, unsigned int _h,
+          unsigned int _ch, const std::string &_fmt)
+      {
+        EXPECT_EQ(1u, _ch);
+        EXPECT_EQ("L16", _fmt);
+        const auto *p16 = reinterpret_cast<const uint16_t *>(_d);
+        wideL16.assign(p16, p16 + static_cast<size_t>(_w) * _h);
+      });
+  remote::SensorResultItem wideRgb;
+  wideRgb.width = 4u;
+  wideRgb.height = 4u;
+  wideRgb.pixel_format = static_cast<uint32_t>(PF_R8G8B8);
+  wideRgb.rgb_data.assign(4u * 4u * 3u, 128u);
+  wideCam->ApplyBatchResult(wideRgb);
+  wideCam->PostRender();
+  ASSERT_EQ(16u, wideL16.size());
+  EXPECT_GT(wideL16[0], 30000u);
+
+  // RemoteRayQuery::SetFromCamera(wideCam, faceIdx, (0, 0)) for all 6 faces
+  auto rq = scene->CreateRayQuery();
+  ASSERT_NE(nullptr, rq);
+  const math::Vector3d expectedDirs[6] = {
+      { 0.0, -1.0,  0.0},  // face 0: +X_gl (right)
+      { 0.0,  1.0,  0.0},  // face 1: -X_gl (left)
+      { 0.0,  0.0,  1.0},  // face 2: +Y_gl (up)
+      { 0.0,  0.0, -1.0},  // face 3: -Y_gl (down)
+      { 1.0,  0.0,  0.0},  // face 4: -Z_gl (forward)
+      {-1.0,  0.0,  0.0},  // face 5: +Z_gl (back)
+  };
+  for (uint32_t face = 0u; face < 6u; ++face)
+  {
+    rq->SetFromCamera(wideCam, face, math::Vector2d(0.0, 0.0));
+    EXPECT_NEAR(expectedDirs[face].X(), rq->Direction().X(), 1e-5);
+    EXPECT_NEAR(expectedDirs[face].Y(), rq->Direction().Y(), 1e-5);
+    EXPECT_NEAR(expectedDirs[face].Z(), rq->Direction().Z(), 1e-5);
+  }
 
   eng->Destroy();
 }

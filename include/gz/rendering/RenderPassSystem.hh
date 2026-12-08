@@ -68,11 +68,27 @@ namespace gz
                 return this->CreateImpl(typeid(T).name());
               }
 
-      /// \brief Register a render pass factory to the system
+      /// \brief Register a render pass factory to the system (global fallback)
       /// \param[in] _type Render pass type, i.e. type id of render pass class
       /// \param[in] _factory Factory used to create the render pass
       public: static void Register(const std::string &_type,
           RenderPassFactory *_factory);
+
+      /// \brief Register a render pass factory scoped to this RenderPassSystem
+      /// instance only, taking precedence over the global registry so multiple
+      /// render engines loaded in the same process never clobber each other.
+      /// \param[in] _type Render pass type, i.e. type id of render pass class
+      /// \param[in] _factory Factory used to create the render pass
+      public: void RegisterInstance(const std::string &_type,
+          RenderPassFactory *_factory);
+
+      /// \brief Templated helper to register a per-instance render pass factory
+      /// \param[in] _factory Factory used to create the render pass
+      public: template<typename T> void RegisterLocal(
+                  RenderPassFactory *_factory)
+              {
+                this->RegisterInstance(typeid(T).name(), _factory);
+              }
 
       /// \brief Implementation for creating render passes
       /// \param[in] _type Render pass type, i.e. type id of render pass class

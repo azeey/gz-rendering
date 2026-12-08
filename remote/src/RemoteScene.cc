@@ -49,18 +49,24 @@ using namespace rendering;
 
 namespace
 {
-  /// \brief Canonical grouping key so a companion "<sensor>_rgbCamera"
-  /// (e.g. SegmentationCameraSensor's RGB companion) is always assigned to the
-  /// exact same worker as its parent sensor.
+  /// \brief Canonical grouping key so companion sub-sensors (e.g.
+  /// SegmentationCameraSensor's "<sensor>_rgbCamera" or DVL's
+  /// "<sensor>_depth_sensor" / "<sensor>_image_sensor") are always assigned
+  /// to the exact same worker as their parent sensor.
   std::string CanonicalSensorGroupName(const std::string &_name)
   {
-    constexpr std::string_view kRgbSuffix = "_rgbCamera";
-    if (_name.size() > kRgbSuffix.size() &&
-        _name.compare(
-            _name.size() - kRgbSuffix.size(), kRgbSuffix.size(), kRgbSuffix) ==
-            0)
+    static constexpr std::string_view kSuffixes[] = {
+        "_rgbCamera",
+        "_depth_sensor",
+        "_image_sensor",
+    };
+    for (const std::string_view sfx : kSuffixes)
     {
-      return _name.substr(0, _name.size() - kRgbSuffix.size());
+      if (_name.size() > sfx.size() &&
+          _name.compare(_name.size() - sfx.size(), sfx.size(), sfx) == 0)
+      {
+        return _name.substr(0, _name.size() - sfx.size());
+      }
     }
     return _name;
   }

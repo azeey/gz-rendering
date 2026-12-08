@@ -473,6 +473,31 @@ remote::NodeUpsert RemoteVisual::ToNodeUpsert() const
   out.visible = this->visible;
   out.wireframe = this->wireframe;
 
+  auto extractFloat = [](const Variant &_v, float &_out) -> bool
+  {
+    if (const auto *pFloat = std::get_if<float>(&_v))
+    {
+      _out = *pFloat;
+      return true;
+    }
+    if (const auto *pDouble = std::get_if<double>(&_v))
+    {
+      _out = static_cast<float>(*pDouble);
+      return true;
+    }
+    if (const auto *pInt = std::get_if<int>(&_v))
+    {
+      _out = static_cast<float>(*pInt);
+      return true;
+    }
+    if (const auto *pUint = std::get_if<unsigned int>(&_v))
+    {
+      _out = static_cast<float>(*pUint);
+      return true;
+    }
+    return false;
+  };
+
   if (this->HasUserData("label"))
   {
     const Variant v = this->UserData("label");
@@ -480,21 +505,78 @@ remote::NodeUpsert RemoteVisual::ToNodeUpsert() const
       out.label = static_cast<uint32_t>(*pInt);
     else if (const auto *pUint = std::get_if<unsigned int>(&v))
       out.label = static_cast<uint32_t>(*pUint);
+    else if (const auto *pI64 = std::get_if<int64_t>(&v))
+      out.label = static_cast<uint32_t>(*pI64);
+    else if (const auto *pU64 = std::get_if<uint64_t>(&v))
+      out.label = static_cast<uint32_t>(*pU64);
   }
 
   if (this->HasUserData("temperature"))
   {
     const Variant v = this->UserData("temperature");
-    if (const auto *pFloat = std::get_if<float>(&v))
+    float tempVal = 0.0f;
+    if (extractFloat(v, tempVal))
     {
       out.has_temperature = true;
-      out.temperature = *pFloat;
+      out.temperature = tempVal;
     }
-    else if (const auto *pDouble = std::get_if<double>(&v))
+    else if (const auto *pStr = std::get_if<std::string>(&v))
     {
-      out.has_temperature = true;
-      out.temperature = static_cast<float>(*pDouble);
+      if (!pStr->empty())
+      {
+        out.properties.push_back(remote::PropertyKV::String(
+            remote::props::kTemperatureMapUri, *pStr));
+      }
     }
+  }
+
+  if (this->HasUserData("minTemp"))
+  {
+    float minT = 0.0f;
+    if (extractFloat(this->UserData("minTemp"), minT))
+    {
+      out.properties.push_back(remote::PropertyKV::Float(
+          remote::props::kTemperatureMin, minT));
+    }
+  }
+
+  if (this->HasUserData("maxTemp"))
+  {
+    float maxT = 0.0f;
+    if (extractFloat(this->UserData("maxTemp"), maxT))
+    {
+      out.properties.push_back(remote::PropertyKV::Float(
+          remote::props::kTemperatureMax, maxT));
+    }
+  }
+
+  if (this->HasUserData("laser_retro"))
+  {
+    float retro = 0.0f;
+    if (extractFloat(this->UserData("laser_retro"), retro))
+    {
+      retro = std::clamp(retro, 0.0f, 2000.0f);
+      out.properties.push_back(remote::PropertyKV::Float(
+          remote::props::kLaserRetro, retro));
+    }
+  }
+
+  // Top-level model visual ID directly under scene root (used by backends for
+  // panoptic instance grouping and multi-link bounding-box merging).
+  {
+    uint64_t topId = static_cast<uint64_t>(this->id);
+    if (rootId != 0ull && topId != rootId)
+    {
+      NodePtr cur = this->Parent();
+      int guard = 0;
+      while (cur && static_cast<uint64_t>(cur->Id()) != rootId && guard++ < 64)
+      {
+        topId = static_cast<uint64_t>(cur->Id());
+        cur = cur->Parent();
+      }
+    }
+    out.properties.push_back(remote::PropertyKV::Int64(
+        remote::props::kTopLevelNodeId, static_cast<int64_t>(topId)));
   }
 
   if (primaryGeom)

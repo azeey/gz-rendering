@@ -50,6 +50,7 @@
 #include "gz/rendering/remote/EmbeddedBackendApi.h"
 #include "gz/rendering/remote/InProcBus.hh"
 #include "gz/rendering/remote/RemoteRenderEngine.hh"
+#include "gz/rendering/remote/RemoteRenderPass.hh"
 #include "gz/rendering/remote/RemoteScene.hh"
 #include "gz/rendering/remote/RemoteStorage.hh"
 #include "gz/rendering/remote/RemoteTransport.hh"
@@ -450,6 +451,7 @@ RenderEngine *RemoteRenderEnginePlugin::Engine() const
 RemoteRenderEngine::RemoteRenderEngine()
   : dataPtr(std::make_unique<RemoteRenderEnginePrivate>())
 {
+  RegisterRemoteRenderPasses(this->renderPassSystem);
 }
 
 RemoteRenderEngine::~RemoteRenderEngine()

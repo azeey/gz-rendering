@@ -59,6 +59,7 @@ namespace gz
       private: CameraPtr lastCamera;
       private: math::Vector2d lastNdc{0.0, 0.0};
       private: bool hasCameraCoord = false;
+      private: uint32_t explicitVisibilityMask = GZ_VISIBILITY_ALL;
 
       private: friend class RemoteScene;
     };

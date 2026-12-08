@@ -185,10 +185,16 @@ namespace gz
       public: virtual void SetImageFormat(
                   PixelFormat _format, bool _reinterpretable = false) override;
       public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetAspectRatio(const double _ratio) override;
+      public: virtual void SetAntiAliasing(const unsigned int _aa) override;
       public: virtual void SetNearClipPlane(const double _near) override;
       public: virtual void SetFarClipPlane(const double _far) override;
       public: virtual void SetProjectionType(
                   CameraProjectionType _type) override;
+      public: virtual void SetProjectionMatrix(
+                  const math::Matrix4d &_matrix) override;
+      public: virtual math::Matrix4d ProjectionMatrix() const override;
+      public: virtual bool SaveFrame(const std::string &_name) override;
       public: virtual void Destroy() override;
 
       // RemoteSensor overrides
@@ -239,6 +245,8 @@ namespace gz
       private: bool EnsureShmReaderOpenLocked();
 
       private: RemoteRenderTexturePtr renderTexture;
+      private: bool customProjectionMatrix = false;
+      private: bool renderPassesApplied = false;
       private: mutable std::mutex viewportMtx;
       private: bool viewportEnabled = false;
       private: bool viewportResizeDirty = false;
@@ -288,9 +296,18 @@ namespace gz
 
       public: virtual void SetImageWidth(const unsigned int _width) override;
       public: virtual void SetImageHeight(const unsigned int _height) override;
+      public: virtual void SetImageFormat(
+                  PixelFormat _format, bool _reinterpretable = false) override;
       public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetAspectRatio(const double _ratio) override;
+      public: virtual void SetAntiAliasing(const unsigned int _aa) override;
       public: virtual void SetNearClipPlane(const double _near) override;
       public: virtual void SetFarClipPlane(const double _far) override;
+      public: virtual void SetProjectionType(
+                  CameraProjectionType _type) override;
+      public: virtual void SetProjectionMatrix(
+                  const math::Matrix4d &_matrix) override;
+      public: virtual math::Matrix4d ProjectionMatrix() const override;
 
       public: virtual remote::SensorUpsert ToSensorUpsert() const override;
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
@@ -309,11 +326,15 @@ namespace gz
                    uint32_t _rgbChannels);
 
       private: RemoteRenderTexturePtr depthTexture;
+      private: bool customProjectionMatrix = false;
+      private: bool renderPassesApplied = false;
       private: std::vector<float> depthImage;
       private: std::vector<float> rgbPointCloud;  // PF_FLOAT32_RGBA (4 floats/px)
       private: uint32_t lutWidth = 0;
       private: uint32_t lutHeight = 0;
       private: double lutHfov = -1.0;
+      private: bool lutCustomProj = false;
+      private: math::Matrix4d lutProjMatrix = math::Matrix4d::Zero;
       private: std::vector<float> tanYawLut;
       private: std::vector<float> tanPitchLut;
       private: bool pendingBatchHasRgb = false;
@@ -357,6 +378,8 @@ namespace gz
       public: virtual void SetVerticalAngleMax(const double _angle) override;
       public: virtual void SetNearClipPlane(const double _near) override;
       public: virtual void SetFarClipPlane(const double _far) override;
+      public: virtual void SetHorizontalResolution(double _resolution) override;
+      public: virtual void SetVerticalResolution(double _resolution) override;
 
       /// \brief Attach explicit hardware-RT RayTable spec (rolling-shutter /
       /// non-uniform beam pattern).
@@ -431,6 +454,28 @@ namespace gz
                   unsigned int, unsigned int,
                   const std::string &)> _subscriber) override;
 
+      public: virtual void SetImageWidth(const unsigned int _width) override;
+      public: virtual void SetImageHeight(const unsigned int _height) override;
+      public: virtual void SetImageFormat(
+                  PixelFormat _format, bool _reinterpretable = false) override;
+      public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetAspectRatio(const double _ratio) override;
+      public: virtual void SetAntiAliasing(const unsigned int _aa) override;
+      public: virtual void SetNearClipPlane(const double _near) override;
+      public: virtual void SetFarClipPlane(const double _far) override;
+      public: virtual void SetProjectionType(
+                  CameraProjectionType _type) override;
+      public: virtual void SetProjectionMatrix(
+                  const math::Matrix4d &_matrix) override;
+      public: virtual math::Matrix4d ProjectionMatrix() const override;
+      public: virtual void SetAmbientTemperature(float _ambient) override;
+      public: virtual void SetAmbientTemperatureRange(float _range) override;
+      public: virtual void SetMinTemperature(float _min) override;
+      public: virtual void SetMaxTemperature(float _max) override;
+      public: virtual void SetLinearResolution(float _resolution) override;
+      public: virtual void SetHeatSourceTemperatureRange(
+                  float _range) override;
+
       public: virtual remote::SensorUpsert ToSensorUpsert() const override;
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
       public: virtual void ApplyBatchResult(
@@ -441,6 +486,8 @@ namespace gz
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
       private: RemoteRenderTexturePtr thermalTexture;
+      private: bool customProjectionMatrix = false;
+      private: bool renderPassesApplied = false;
       private: std::vector<uint16_t> thermalBuffer;
       private: bool thermalUsesExternal = false;
       private: common::EventT<void(const uint16_t *, unsigned int, unsigned int,
@@ -463,12 +510,34 @@ namespace gz
       public: virtual void PostRender() override;
       public: virtual void Destroy() override;
       public: virtual void CreateSegmentationTexture() override;
+      public: virtual uint8_t *SegmentationData() const override;
       public: virtual void LabelMapFromColoredBuffer(
                   uint8_t *_labelBuffer) const override;
       public: virtual common::ConnectionPtr ConnectNewSegmentationFrame(
                   std::function<void(const uint8_t *, unsigned int,
                   unsigned int, unsigned int,
                   const std::string &)> _subscriber) override;
+
+      public: virtual void SetImageWidth(const unsigned int _width) override;
+      public: virtual void SetImageHeight(const unsigned int _height) override;
+      public: virtual void SetImageFormat(
+                  PixelFormat _format, bool _reinterpretable = false) override;
+      public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetAspectRatio(const double _ratio) override;
+      public: virtual void SetAntiAliasing(const unsigned int _aa) override;
+      public: virtual void SetNearClipPlane(const double _near) override;
+      public: virtual void SetFarClipPlane(const double _far) override;
+      public: virtual void SetProjectionType(
+                  CameraProjectionType _type) override;
+      public: virtual void SetProjectionMatrix(
+                  const math::Matrix4d &_matrix) override;
+      public: virtual math::Matrix4d ProjectionMatrix() const override;
+      public: virtual void SetSegmentationType(
+                  SegmentationType _type) override;
+      public: virtual void EnableColoredMap(bool _enable) override;
+      public: virtual void SetBackgroundColor(
+                  const math::Color &_color) override;
+      public: virtual void SetBackgroundLabel(int _label) override;
 
       public: virtual remote::SensorUpsert ToSensorUpsert() const override;
       public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
@@ -480,8 +549,11 @@ namespace gz
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
       private: RemoteRenderTexturePtr segTexture;
+      private: bool customProjectionMatrix = false;
       private: std::vector<uint8_t> segBuffer;
+      private: std::vector<uint32_t> lastSemanticIds;
       private: bool segUsesExternalRgb = false;
+      private: bool segUsesExternalSemantic = false;
       private: common::EventT<void(const uint8_t *, unsigned int, unsigned int,
                    unsigned int, const std::string &)> newSegmentationFrame;
 
@@ -496,9 +568,25 @@ namespace gz
       public: virtual ~RemoteWideAngleCamera();
 
       public: virtual void Init() override;
+      public: virtual void PreRender() override;
       public: virtual void Render() override;
       public: virtual void PostRender() override;
       public: virtual void Copy(Image &_image) const override;
+      public: virtual void Destroy() override;
+      public: virtual void SetLens(const CameraLens &_lens) override;
+      public: virtual void SetImageWidth(const unsigned int _width) override;
+      public: virtual void SetImageHeight(const unsigned int _height) override;
+      public: virtual void SetImageFormat(
+                  PixelFormat _format, bool _reinterpretable = false) override;
+      public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetAspectRatio(const double _ratio) override;
+      public: virtual void SetAntiAliasing(const unsigned int _aa) override;
+      public: virtual void SetNearClipPlane(const double _near) override;
+      public: virtual void SetFarClipPlane(const double _far) override;
+      public: virtual math::Vector3d Project3d(
+                  const math::Vector3d &_pt) const override;
+      public: uint32_t EnvTextureSize() const;
+      public: void SetEnvTextureSize(uint32_t _size);
       public: virtual common::ConnectionPtr ConnectNewWideAngleFrame(
                   std::function<void(const unsigned char *, unsigned int,
                   unsigned int, unsigned int,
@@ -514,6 +602,8 @@ namespace gz
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
       private: RemoteRenderTexturePtr wideTexture;
+      private: uint32_t envTextureSize = 512u;
+      private: bool renderPassesApplied = false;
       private: std::vector<unsigned char> wideBuffer;
       private: bool wideUsesExternal = false;
       private: common::EventT<void(const unsigned char *, unsigned int,
@@ -531,8 +621,25 @@ namespace gz
       public: virtual ~RemoteBoundingBoxCamera();
 
       public: virtual void Init() override;
+      public: virtual void PreRender() override;
       public: virtual void Render() override;
       public: virtual void PostRender() override;
+      public: virtual void Destroy() override;
+      public: virtual void SetImageWidth(const unsigned int _width) override;
+      public: virtual void SetImageHeight(const unsigned int _height) override;
+      public: virtual void SetImageFormat(
+                  PixelFormat _format, bool _reinterpretable = false) override;
+      public: virtual void SetHFOV(const math::Angle &_hfov) override;
+      public: virtual void SetAspectRatio(const double _ratio) override;
+      public: virtual void SetAntiAliasing(const unsigned int _aa) override;
+      public: virtual void SetNearClipPlane(const double _near) override;
+      public: virtual void SetFarClipPlane(const double _far) override;
+      public: virtual void SetProjectionType(
+                  CameraProjectionType _type) override;
+      public: virtual void SetProjectionMatrix(
+                  const math::Matrix4d &_matrix) override;
+      public: virtual math::Matrix4d ProjectionMatrix() const override;
+      public: virtual void SetBoundingBoxType(BoundingBoxType _type) override;
       public: virtual common::ConnectionPtr ConnectNewBoundingBoxes(
                   std::function<void(
                   const std::vector<BoundingBox> &)> _subscriber) override;
@@ -540,9 +647,17 @@ namespace gz
                   const math::Color &_color,
                   const BoundingBox &_box) const override;
 
+      public: virtual remote::SensorUpsert ToSensorUpsert() const override;
+      public: virtual remote::SensorTriggerItem ToTriggerItem() const override;
+      public: virtual void ApplyBatchResult(
+                  const remote::SensorResultItem &_result) override;
+      public: virtual void ApplyBatchResultMutable(
+                  remote::SensorResultItem &_result) override;
+
       protected: virtual RenderTargetPtr RenderTarget() const override;
 
       private: RemoteRenderTexturePtr bboxTexture;
+      private: bool customProjectionMatrix = false;
       private: common::EventT<void(const std::vector<BoundingBox> &)>
                    newBoundingBoxes;
 

@@ -25,6 +25,8 @@ using namespace rendering;
 /// \brief Private implementation of the RenderPassSystem class
 class gz::rendering::RenderPassSystemPrivate
 {
+  /// \brief Per-engine render pass factories (checked before global registry).
+  public: std::map<std::string, RenderPassFactory *> localMap;
 };
 
 //////////////////////////////////////////////////
@@ -42,8 +44,17 @@ RenderPassSystem::~RenderPassSystem() = default;
 RenderPassPtr RenderPassSystem::CreateImpl(const std::string &_type)
 {
   RenderPassPtr pass;
+  if (this->dataPtr)
+  {
+    auto localIt = this->dataPtr->localMap.find(_type);
+    if (localIt != this->dataPtr->localMap.end() && localIt->second)
+    {
+      pass.reset(localIt->second->New());
+      return pass;
+    }
+  }
   auto it = GetRenderPassMap().find(_type);
-  if (it != GetRenderPassMap().end())
+  if (it != GetRenderPassMap().end() && it->second)
   {
     pass.reset(it->second->New());
   }
@@ -53,6 +64,14 @@ RenderPassPtr RenderPassSystem::CreateImpl(const std::string &_type)
            << std::endl;
   }
   return pass;
+}
+
+//////////////////////////////////////////////////
+void RenderPassSystem::RegisterInstance(const std::string &_name,
+    RenderPassFactory *_factory)
+{
+  if (this->dataPtr)
+    this->dataPtr->localMap[_name] = _factory;
 }
 
 //////////////////////////////////////////////////
